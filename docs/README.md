@@ -590,6 +590,22 @@ As noted in Section 3, all event types are stored in the segment files, not just
 
 Internally, Jetstream doesn't care about handles, identity updates, or hosting status, but consumers of the application certainly do. `#identity`, `#account`, and `#sync` events are stored in-line with `#commit` events in the same segment blocks and passed along to clients as they come over the firehose.
 
+Identity replay detection is enabled by default. Operators may set
+`JETSTREAM_DISABLE_IDENTITY_REPLAY_DETECTION=true` (or pass
+`jetstream serve --disable-identity-replay-detection`) to skip per-DID identity
+replay-state reads and writes during both bootstrap capture and steady-state
+ingestion. Replayed identity notifications are then archived with fresh Jetstream
+cursors and observation timestamps and delivered again; consumers must tolerate
+duplicates and resolve current identity state rather than treating notification
+order as authoritative. Account, commit, and sync replay protection remains
+enabled. Identity duplicates do not change repository reconstruction or deletion
+compaction.
+
+Existing identity replay metadata is retained while detection is disabled.
+Re-enabling detection resumes from that saved state; it does not retroactively
+deduplicate the archive or track identities archived while detection was disabled,
+so those events can be archived again if replayed.
+
 #### Identity/Account delivery and the collection filter
 
 The legacy `/subscribe` (v1) endpoint preserves the original Jetstream contract: regardless of `wantedCollections`, all subscribers receive `#account` and `#identity` events (they are still gated by `wantedDids`). This is intentional backwards compatibility and must not change.

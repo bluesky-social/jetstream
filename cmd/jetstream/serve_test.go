@@ -85,6 +85,7 @@ func TestServeOptionsFromCLI_Defaults(t *testing.T) {
 	require.Equal(t, backfill.DefaultFailedRepoRetryWorkers, opts.FailedRepoRetryWorkers)
 	require.Equal(t, backfill.DefaultFailedRepoRetryHostWorkers, opts.FailedRepoRetryHostWorkers)
 	require.Equal(t, backfill.DefaultFailedRepoRetryMaxDelay, opts.FailedRepoRetryMaxDelay)
+	require.False(t, opts.DisableIdentityReplayDetection)
 	require.False(t, opts.DisableRepoActionRateLimits)
 	require.Equal(t, 36*time.Hour, opts.CursorLookback)
 	require.Equal(t, jetstreamd.DefaultCompactionCacheGrace, opts.CompactionCacheGrace)
@@ -218,6 +219,7 @@ func TestServeOptionsFromCLI_Overrides(t *testing.T) {
 		"--failed-repo-retry-workers=9",
 		"--failed-repo-retry-host-workers=3",
 		"--failed-repo-retry-max-delay=48h",
+		"--disable-identity-replay-detection",
 		"--disable-repo-action-rate-limits",
 		"--cursor-lookback=7h",
 		"--compaction-cache-grace=17m",
@@ -261,6 +263,7 @@ func TestServeOptionsFromCLI_Overrides(t *testing.T) {
 	require.Equal(t, 9, opts.FailedRepoRetryWorkers)
 	require.Equal(t, 3, opts.FailedRepoRetryHostWorkers)
 	require.Equal(t, 48*time.Hour, opts.FailedRepoRetryMaxDelay)
+	require.True(t, opts.DisableIdentityReplayDetection)
 	require.True(t, opts.DisableRepoActionRateLimits)
 	require.Equal(t, 7*time.Hour, opts.CursorLookback)
 	require.Equal(t, 17*time.Minute, opts.CompactionCacheGrace)
@@ -370,6 +373,29 @@ func TestServeOptionsFromCLI_DisableRepoActionRateLimitsEnv(t *testing.T) {
 
 	require.NoError(t, app.Run(t.Context(), []string{"jetstream", "serve"}))
 	require.True(t, opts.DisableRepoActionRateLimits)
+}
+
+func TestServeOptionsFromCLI_DisableIdentityReplayDetectionEnv(t *testing.T) {
+	withClearedEnv(t)
+
+	app := newTestApp()
+	var opts jetstreamd.Options
+	for _, cmd := range app.Commands {
+		if cmd.Name != "serve" {
+			continue
+		}
+		cmd.Action = func(_ context.Context, cmd *cli.Command) error {
+			var err error
+			opts, err = serveOptionsFromCommand(cmd)
+			return err
+		}
+		break
+	}
+
+	t.Setenv("JETSTREAM_DISABLE_IDENTITY_REPLAY_DETECTION", "true")
+
+	require.NoError(t, app.Run(t.Context(), []string{"jetstream", "serve"}))
+	require.True(t, opts.DisableIdentityReplayDetection)
 }
 
 func TestServeOptionsFromCLI_RejectsBackfillReposWithMaxBackfillRepos(t *testing.T) {

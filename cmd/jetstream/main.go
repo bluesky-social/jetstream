@@ -318,6 +318,12 @@ func serveCommand() *cli.Command {
 				Value:   jetstreamd.DefaultFailedRepoRetryMaxDelay,
 			},
 			&cli.BoolFlag{
+				Name:    "disable-identity-replay-detection",
+				Usage:   "Skip identity replay-state reads and writes; replayed identity events are archived and delivered again.",
+				Sources: cli.EnvVars("JETSTREAM_DISABLE_IDENTITY_REPLAY_DETECTION"),
+				Value:   false,
+			},
+			&cli.BoolFlag{
 				Name:    "disable-repo-action-rate-limits",
 				Usage:   "Disable per-source-IP rate limits for expensive status-page repo actions such as repo verification.",
 				Sources: cli.EnvVars("JETSTREAM_DISABLE_REPO_ACTION_RATE_LIMITS"),
@@ -729,6 +735,7 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		FailedRepoRetryHostWorkers:     cmd.Int("failed-repo-retry-host-workers"),
 		FailedRepoRetryMaxDelay:        cmd.Duration("failed-repo-retry-max-delay"),
 		DisableRepoActionRateLimits:    cmd.Bool("disable-repo-action-rate-limits"),
+		DisableIdentityReplayDetection: cmd.Bool("disable-identity-replay-detection"),
 		CursorLookback:                 cmd.Duration("cursor-lookback"),
 		CompactionCacheGrace:           cmd.Duration("compaction-cache-grace"),
 		PlanMaxDIDs:                    cmd.Int("plan-max-dids"),

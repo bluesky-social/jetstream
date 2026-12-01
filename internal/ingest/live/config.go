@@ -107,6 +107,10 @@ type Config struct {
 	// the same pebble batch as the relay cursor after a segment block fsyncs.
 	SyncStateStore *syncstate.StateStore
 
+	// DisableIdentityReplayDetection archives replayed #identity events and skips
+	// their applied-seq reads and writes. Other replay protection remains enabled.
+	DisableIdentityReplayDetection bool
+
 	// Tombstones, when set, is updated after each event is durably appended
 	// and assigned a seq. Steady-state passes use it as their live in-memory
 	// tombstone source; bootstrap leaves it nil because live_segments are

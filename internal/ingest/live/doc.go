@@ -7,6 +7,11 @@
 // cursor with seq/next after segment fsync, keeping the cursor at or behind
 // durable data.
 //
+// Identity replay detection is enabled by default. With
+// Config.DisableIdentityReplayDetection, identity notifications archive even on
+// replay and their applied-seq metadata is neither read nor updated. Existing
+// identity metadata is retained for a later session that re-enables detection.
+//
 // Config.Verifier must be a non-nil Sync 1.1 verifier or Open returns
 // ErrInvalidConfig. Runtime wiring owns the process-wide verifier and its
 // resync worker pool, pebble state store, and identity cache.

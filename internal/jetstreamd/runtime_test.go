@@ -33,12 +33,15 @@ func TestRuntimePublicAddrBeforeRunIsEmpty(t *testing.T) {
 
 	t.Run("built before run", func(t *testing.T) {
 		t.Parallel()
-		rt, err := Build(t.Context(), testOptions(t))
+		opts := testOptions(t)
+		opts.DisableIdentityReplayDetection = true
+		rt, err := Build(t.Context(), opts)
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			require.NoError(t, rt.Close(context.Background()))
 		})
 
+		require.True(t, rt.sessions.orch.DisableIdentityReplayDetection)
 		require.Empty(t, rt.PublicAddr())
 	})
 }

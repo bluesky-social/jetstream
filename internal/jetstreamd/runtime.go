@@ -453,6 +453,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 			FailedRepoRetryMaxDelay:        opts.FailedRepoRetryMaxDelay,
 			LiveReconnectBackoff:           opts.LiveReconnectBackoff,
 			LiveDial:                       opts.LiveDial,
+			DisableIdentityReplayDetection: opts.DisableIdentityReplayDetection,
 			Catalog:                        segCatalog,
 			OnSegmentCompacted:             onSegmentCompacted,
 			SegmentManifestChecksums:       mft.SegmentChecksums,

@@ -104,6 +104,10 @@ type Options struct {
 	// expensive operator-triggered repo actions on the status UI.
 	DisableRepoActionRateLimits bool
 
+	// DisableIdentityReplayDetection archives replayed #identity events and skips
+	// their applied-seq reads and writes. Other replay protection remains enabled.
+	DisableIdentityReplayDetection bool
+
 	// BackfillRetryBaseDelay, when > 0, overrides the bootstrap backfill
 	// engine's initial retry backoff (atmos default 1s). Used by the
 	// oracle fault-injection harness to keep injected transient getRepo

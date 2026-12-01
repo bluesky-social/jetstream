@@ -70,6 +70,10 @@ type Config struct {
 	// atomically with the relay cursor after block fsync.
 	SyncStateStore *syncstate.StateStore
 
+	// DisableIdentityReplayDetection archives replayed #identity events and skips
+	// their applied-seq reads and writes. Other replay protection remains enabled.
+	DisableIdentityReplayDetection bool
+
 	// Tombstones is the steady-state live tombstone set. Bootstrap leaves
 	// live.Config.Tombstones nil because live_segments are re-sequenced at
 	// merge.

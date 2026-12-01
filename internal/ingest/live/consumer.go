@@ -123,7 +123,9 @@ func Open(cfg Config) (*Consumer, error) {
 				case segment.KindAccount:
 					ss.RecordAccountSeq(atmos.DID(ev.DID), ev.UpstreamRelayCursor)
 				case segment.KindIdentity:
-					ss.RecordIdentitySeq(atmos.DID(ev.DID), ev.UpstreamRelayCursor)
+					if !cfg.DisableIdentityReplayDetection {
+						ss.RecordIdentitySeq(atmos.DID(ev.DID), ev.UpstreamRelayCursor)
+					}
 				}
 				if m := c.promoteAt.Load(); m != nil && m.row == ev {
 					c.promoteSyncState(m.group)
@@ -340,7 +342,7 @@ func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segme
 // below a newer applied seq; relay gaps are counted and logged when observed.
 // Zero means no identity row has been applied.
 func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segment.Event) (bool, error) {
-	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindIdentity {
+	if c.cfg.DisableIdentityReplayDetection || c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindIdentity {
 		return false, nil
 	}
 	applied, err := c.cfg.SyncStateStore.LoadAppliedIdentitySeq(ctx, atmos.DID(segEvts[0].DID))
