@@ -51,8 +51,8 @@ func TestReplayBatch_WANLatency(t *testing.T) {
 			frames[i] = encodeFrame(t, "#commit", body)
 		}
 	}
-	for _, size := range []int{1, replayBatchSize} {
-		t.Run(fmt.Sprintf("batch_%d", size), func(t *testing.T) {
+	for _, readAhead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read_ahead_%t", readAhead), func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -65,8 +65,8 @@ func TestReplayBatch_WANLatency(t *testing.T) {
 					// One worker keeps the repeated commit DID's queue
 					// unbounded so this measures backlog, not drops.
 					Parallelism: gt.Some(1),
-					BatchSize:   gt.Some(size), BatchTimeout: gt.Some(replayBatchTimeout),
-					Verifier: gt.Some[*atmossync.Verifier](nil),
+					BatchSize:   gt.Some(1),
+					Verifier:    gt.Some[*atmossync.Verifier](nil),
 					Dial: gt.Some[streaming.DialFunc](func(context.Context, string, streaming.DialConfig) (streaming.Conn, *http.Response, error) {
 						return conn, nil, nil
 					}),
@@ -94,9 +94,16 @@ func TestReplayBatch_WANLatency(t *testing.T) {
 						time.Sleep(interval)
 					}
 				}()
-				for batch, err := range client.Events(ctx) {
+				if readAhead {
+					stream := newEventStream(client)
+					c.stream.Store(stream)
+					_, err := c.consumeEvents(ctx, stream)
 					require.NoError(t, err)
-					require.NoError(t, c.processBatch(ctx, batch))
+				} else {
+					for batch, err := range client.Events(ctx) {
+						require.NoError(t, err)
+						require.NoError(t, c.processBatch(ctx, batch))
+					}
 				}
 				require.Len(t, delays, total)
 				elapsed := time.Since(start)
@@ -104,7 +111,7 @@ func TestReplayBatch_WANLatency(t *testing.T) {
 				p95 := delays[len(delays)*95/100]
 				t.Logf("synthetic replay-read workload: elapsed=%s throughput=%.0f/s reads=%d p95=%s", elapsed, total/elapsed.Seconds(), st.bulk.Load(), p95)
 				require.Zero(t, st.gets.Load())
-				if size == 1 {
+				if !readAhead {
 					require.Equal(t, int64(total/10), st.bulk.Load())
 					require.Greater(t, elapsed, 19*time.Second)
 				} else {

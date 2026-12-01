@@ -51,20 +51,14 @@ type Consumer struct {
 	// drive processBatch directly, or the very first Close before
 	// the client has yielded any events).
 	//
-	// In Run, we install `client` below and prefer client.Cursor()
-	// over lastUpstream, because atmos's watermark is the only
-	// safe-to-persist value: it stays behind any seq still being
-	// verified in another worker. Persisting lastUpstream from
-	// inside Run would risk skipping a still-in-flight smaller seq
-	// across a crash, dropping it from the archive permanently.
+	// In Run, eventStream fences atmos's verification watermark behind
+	// deliveries still queued or being appended. lastUpstream alone can
+	// skip a smaller seq still being verified in another worker.
 	lastUpstream atomic.Int64
 
-	// client is set once at the top of Run after NewClient succeeds, and
-	// consulted by the durable-batch cursor sampler to read the
-	// watermark-correct cursor. nil before Run starts, after a Run failure
-	// that never reached client construction, and in tests that exercise
-	// processBatch in isolation.
-	client atomic.Pointer[streaming.Client]
+	// stream remains attached through Close: unprocessed read-ahead must
+	// still fence the final durable batch after a failure or cancellation.
+	stream atomic.Pointer[eventStream]
 
 	// promoteAt names the row whose append promotes its upstream event's
 	// verifier state; see promoteSyncState.
@@ -356,14 +350,11 @@ func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segm
 	return true
 }
 
-// cursorValue returns the safe-to-persist upstream cursor: atmos's
-// watermark when a streaming.Client is attached, falling back to
-// lastUpstream otherwise (tests + early shutdown before any events
-// flow). The watermark is always <= the highest seq we've buffered,
-// so persisting it can never skip a still-in-flight smaller seq.
+// cursorValue fences atmos's verification watermark behind every delivery
+// not yet fully appended. Direct processBatch tests use lastUpstream instead.
 func (c *Consumer) cursorValue() int64 {
-	if cl := c.client.Load(); cl != nil {
-		return cl.Cursor()
+	if stream := c.stream.Load(); stream != nil {
+		return stream.cursor()
 	}
 	return c.lastUpstream.Load()
 }
@@ -509,11 +500,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 	opts := streaming.Options{
 		URL:    wsURL,
 		Cursor: gt.Some(startCursor),
-		// Collect several identity events per WAN read without inheriting
-		// atmos's 500ms default latency. The size also bounds lookahead
-		// during catch-up when the relay is already buffered.
-		BatchSize:    gt.Some(replayBatchSize),
-		BatchTimeout: gt.Some(replayBatchTimeout),
+		// Deliver immediately; eventStream combines only deliveries that
+		// accumulated while the consumer was busy.
+		BatchSize: gt.Some(1),
 		// Verifier is supplied by the caller via livestream.Config; the
 		// streaming layer would otherwise auto-attach an in-memory verifier
 		// that doesn't survive restart. cmd/jetstream constructs ours with
@@ -538,7 +527,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("livestream: new client: %w", err)
 	}
-	c.client.Store(client)
+	stream := newEventStream(client)
+	c.stream.Store(stream)
 	defer func() {
 		// On a clean ctx-cancel shutdown atmos's Events iterator has
 		// already torn the socket down (consumeLoop calls conn.CloseNow
@@ -564,20 +554,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 	// so resubscribe with backoff until ctx is cancelled. The client keeps
 	// its watermark cursor across Events calls.
 	for attempt := 0; ; attempt++ {
-		for batch, err := range client.Events(ctx) {
-			if err != nil {
-				// Stream-level errors flow through here; atmos has
-				// already flushed the partial batch as nil + err.
-				// Classify, log, and continue — the next iteration
-				// will either reconnect or yield the next batch.
-				c.noteStreamError(ctx, err)
-				continue
-			}
+		received, err := c.consumeEvents(ctx, stream)
+		if err != nil {
+			return err
+		}
+		if received {
 			attempt = 0
-
-			if perr := c.processBatch(ctx, batch); perr != nil {
-				return perr
-			}
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -588,7 +570,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		c.logger.ErrorContext(ctx, "upstream stream ended; resubscribing",
 			"attempt", attempt,
 			"delay", d,
-			"cursor", client.Cursor(),
+			"cursor", stream.cursor(),
 		)
 		t := time.NewTimer(d)
 		select {
@@ -684,10 +666,7 @@ func (c *Consumer) noteStreamError(ctx context.Context, err error) {
 	c.logger.WarnContext(ctx, "stream error", "err", err)
 }
 
-const (
-	replayBatchSize    = 256
-	replayBatchTimeout = 50 * time.Millisecond
-)
+const replayBatchSize = 256
 
 // processBatch writes one batch of decoded events into the writer.
 func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) error {
