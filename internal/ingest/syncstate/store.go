@@ -22,7 +22,7 @@ const (
 )
 
 // StateStore implements sync.StateStore over the metadata store. One instance
-// can serve the process.
+// serves one writer session.
 //
 // SaveChain and SaveHosting first update pending maps. The verifier can read
 // these writes, but they cannot reach the metadata store before the corresponding event
@@ -411,6 +411,49 @@ func (p *StateStore) LoadAppliedIdentitySeq(ctx context.Context, did atmos.DID) 
 		return 0, fmt.Errorf("syncstate: load applied identity seq %s: %w", did, err)
 	}
 	return got, nil
+}
+
+// LoadAppliedIdentitySeqs loads a batch's replay baselines in one metadata
+// round trip, deduplicating DIDs and retaining absent keys as zero. Promoted
+// state takes precedence and needs no read. The consumer must serialize this
+// call with identity appends and Delete, then ratchet the returned map after
+// each successful identity append: commits can clear promoted state while the
+// batch is being processed. No future event's seq may enter the map early.
+func (p *StateStore) LoadAppliedIdentitySeqs(ctx context.Context, dids []atmos.DID) (map[atmos.DID]int64, error) {
+	seqs := make(map[atmos.DID]int64, len(dids))
+	var keys [][]byte
+	var missing []atmos.DID
+	p.mu.Lock()
+	for _, did := range dids {
+		if _, ok := seqs[did]; ok {
+			continue
+		}
+		seq, ok := p.promotedIdent[did]
+		seqs[did] = seq
+		if !ok {
+			keys = append(keys, identKey(did))
+			missing = append(missing, did)
+		}
+	}
+	p.mu.Unlock()
+	if len(keys) == 0 {
+		return seqs, nil
+	}
+	values, err := p.s.GetMany(ctx, keys)
+	if err != nil {
+		return nil, fmt.Errorf("syncstate: load applied identity seqs: %w", err)
+	}
+	for i, val := range values {
+		if val == nil {
+			continue
+		}
+		seq, err := decodeIdentitySeq(val)
+		if err != nil {
+			return nil, fmt.Errorf("syncstate: load applied identity seq %s: %w", missing[i], err)
+		}
+		seqs[missing[i]] = seq
+	}
+	return seqs, nil
 }
 
 // LoadAppliedAccountSeq returns the highest #account seq whose row has

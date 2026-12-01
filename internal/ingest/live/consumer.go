@@ -339,16 +339,13 @@ func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segme
 // membership set. This also drops a previously missing event if it reappears
 // below a newer applied seq; relay gaps are counted and logged when observed.
 // Zero means no identity row has been applied.
-func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segment.Event) (bool, error) {
+func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segment.Event, appliedSeqs map[atmos.DID]int64) bool {
 	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindIdentity {
-		return false, nil
+		return false
 	}
-	applied, err := c.cfg.SyncStateStore.LoadAppliedIdentitySeq(ctx, atmos.DID(segEvts[0].DID))
-	if err != nil {
-		return false, fmt.Errorf("livestream: identity replay guard: %w", err)
-	}
+	applied := appliedSeqs[atmos.DID(segEvts[0].DID)]
 	if applied == 0 || segEvts[0].UpstreamRelayCursor > applied {
-		return false, nil
+		return false
 	}
 	c.cfg.Metrics.incReplayedIdentityEventsDropped()
 	c.logger.WarnContext(ctx, "dropped replayed identity event",
@@ -356,7 +353,7 @@ func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segm
 		"seq", segEvts[0].UpstreamRelayCursor,
 		"applied_seq", applied,
 	)
-	return true, nil
+	return true
 }
 
 // cursorValue returns the safe-to-persist upstream cursor: atmos's
@@ -510,9 +507,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 	)
 
 	opts := streaming.Options{
-		URL:       wsURL,
-		Cursor:    gt.Some(startCursor),
-		BatchSize: gt.Some(1),
+		URL:    wsURL,
+		Cursor: gt.Some(startCursor),
+		// Collect several identity events per WAN read without inheriting
+		// atmos's 500ms default latency. The size also bounds lookahead
+		// during catch-up when the relay is already buffered.
+		BatchSize:    gt.Some(replayBatchSize),
+		BatchTimeout: gt.Some(replayBatchTimeout),
 		// Verifier is supplied by the caller via livestream.Config; the
 		// streaming layer would otherwise auto-attach an in-memory verifier
 		// that doesn't survive restart. cmd/jetstream constructs ours with
@@ -683,11 +684,30 @@ func (c *Consumer) noteStreamError(ctx context.Context, err error) {
 	c.logger.WarnContext(ctx, "stream error", "err", err)
 }
 
+const (
+	replayBatchSize    = 256
+	replayBatchTimeout = 50 * time.Millisecond
+)
+
 // processBatch writes one batch of decoded events into the writer.
 func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) error {
 	return obs.Span(ctx, func(ctx context.Context) error {
 		witnessed := c.cfg.now()
 		witnessedAt := witnessed.UnixMicro()
+		var identitySeqs map[atmos.DID]int64
+		if ss := c.cfg.SyncStateStore; ss != nil {
+			var dids []atmos.DID
+			for _, evt := range batch {
+				if evt.Identity != nil {
+					dids = append(dids, atmos.DID(evt.Identity.DID))
+				}
+			}
+			var err error
+			identitySeqs, err = ss.LoadAppliedIdentitySeqs(ctx, dids)
+			if err != nil {
+				return fmt.Errorf("livestream: identity replay guard: %w", err)
+			}
+		}
 
 		for _, evt := range batch {
 			c.cfg.Metrics.incEventsReceived()
@@ -799,9 +819,7 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				continue
 			}
 
-			if replayed, err := c.dropReplayedIdentityEvent(ctx, segEvts); err != nil {
-				return err
-			} else if replayed {
+			if c.dropReplayedIdentityEvent(ctx, segEvts, identitySeqs) {
 				c.noteUpstreamSeq(evt.Seq)
 				continue
 			}
@@ -856,6 +874,12 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				}
 				if err != nil {
 					return fmt.Errorf("livestream: append: %w", err)
+				}
+				if identitySeqs != nil && segEvts[i].Kind == segment.KindIdentity {
+					// Retain this append even if its durable commit clears
+					// promotedIdent before a later event in this batch.
+					did := atmos.DID(segEvts[i].DID)
+					identitySeqs[did] = max(identitySeqs[did], segEvts[i].UpstreamRelayCursor)
 				}
 				c.maybeTriggerCompaction()
 
