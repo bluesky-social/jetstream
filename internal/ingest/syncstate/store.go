@@ -22,7 +22,7 @@ const (
 )
 
 // StateStore implements sync.StateStore over the metadata store. One instance
-// can serve the process.
+// serves one writer session.
 //
 // SaveChain and SaveHosting first update pending maps. The verifier can read
 // these writes, but they cannot reach the metadata store before the corresponding event
@@ -411,6 +411,143 @@ func (p *StateStore) LoadAppliedIdentitySeq(ctx context.Context, did atmos.DID) 
 		return 0, fmt.Errorf("syncstate: load applied identity seq %s: %w", did, err)
 	}
 	return got, nil
+}
+
+// ReplayBaselines holds the per-DID applied upstream seqs loaded for one
+// consumer batch: Identity for #identity events and Account for #account
+// events (the max of the archive-owned account ratchet and the legacy applied
+// hosting state). Maps are non-nil whenever the corresponding input is
+// non-empty so callers can ratchet them in place after each appended row.
+type ReplayBaselines struct {
+	Identity map[atmos.DID]int64
+	Account  map[atmos.DID]int64
+}
+
+type replayLookupKind uint8
+
+const (
+	replayLookupIdent replayLookupKind = iota
+	replayLookupAccount
+	replayLookupHosting
+)
+
+type replayLookup struct {
+	did  atmos.DID
+	kind replayLookupKind
+}
+
+// LoadReplayBaselines loads a batch's #identity and #account replay baselines
+// in at most one metadata GetMany round trip, deduplicating DIDs and retaining
+// absent keys as zero. Promoted state takes precedence and needs no metadata
+// read; for #account DIDs, both the account ratchet and the legacy applied
+// hosting key are consulted so neither can miss a higher durable seq. The
+// consumer must serialize this call with appends and Delete, then ratchet the
+// returned maps after each successful append: commits can clear promoted state
+// while the batch is being processed. No future event's seq may enter the maps
+// early.
+func (p *StateStore) LoadReplayBaselines(ctx context.Context, identDIDs, acctDIDs []atmos.DID) (ReplayBaselines, error) {
+	baselines := ReplayBaselines{
+		Identity: make(map[atmos.DID]int64, len(identDIDs)),
+		Account:  make(map[atmos.DID]int64, len(acctDIDs)),
+	}
+	if len(identDIDs) == 0 && len(acctDIDs) == 0 {
+		return baselines, nil
+	}
+
+	type promotedHost struct {
+		did atmos.DID
+		buf []byte
+	}
+	var (
+		keys          [][]byte
+		lookups       []replayLookup
+		promotedHosts []promotedHost
+	)
+
+	p.mu.Lock()
+	for _, did := range identDIDs {
+		if _, ok := baselines.Identity[did]; ok {
+			continue
+		}
+		seq, ok := p.promotedIdent[did]
+		baselines.Identity[did] = seq
+		if !ok {
+			keys = append(keys, identKey(did))
+			lookups = append(lookups, replayLookup{did: did, kind: replayLookupIdent})
+		}
+	}
+	for _, did := range acctDIDs {
+		if _, ok := baselines.Account[did]; ok {
+			continue
+		}
+		seq, ok := p.promotedAccount[did]
+		baselines.Account[did] = seq
+		if !ok {
+			keys = append(keys, acctKey(did))
+			lookups = append(lookups, replayLookup{did: did, kind: replayLookupAccount})
+		}
+		if buf, ok := p.promotedHosting[did]; ok {
+			promotedHosts = append(promotedHosts, promotedHost{did: did, buf: buf})
+		} else {
+			keys = append(keys, hostKey(did))
+			lookups = append(lookups, replayLookup{did: did, kind: replayLookupHosting})
+		}
+	}
+	p.mu.Unlock()
+
+	for _, h := range promotedHosts {
+		state, err := decodeHostingState(h.buf)
+		if err != nil {
+			return ReplayBaselines{}, fmt.Errorf("syncstate: load applied hosting %s: %w", h.did, err)
+		}
+		if state.Seq > baselines.Account[h.did] {
+			baselines.Account[h.did] = state.Seq
+		}
+	}
+
+	if len(keys) == 0 {
+		return baselines, nil
+	}
+
+	values, err := p.s.GetMany(ctx, keys)
+	if err != nil {
+		return ReplayBaselines{}, fmt.Errorf("syncstate: load replay baselines: %w", err)
+	}
+	if len(values) != len(lookups) {
+		return ReplayBaselines{}, fmt.Errorf("syncstate: load replay baselines: got %d values for %d keys", len(values), len(lookups))
+	}
+
+	for i, val := range values {
+		if val == nil {
+			continue
+		}
+		lk := lookups[i]
+		switch lk.kind {
+		case replayLookupIdent:
+			seq, err := decodeIdentitySeq(val)
+			if err != nil {
+				return ReplayBaselines{}, fmt.Errorf("syncstate: load applied identity seq %s: %w", lk.did, err)
+			}
+			baselines.Identity[lk.did] = seq
+		case replayLookupAccount:
+			seq, err := decodeIdentitySeq(val)
+			if err != nil {
+				return ReplayBaselines{}, fmt.Errorf("syncstate: load applied account seq %s: %w", lk.did, err)
+			}
+			if seq > baselines.Account[lk.did] {
+				baselines.Account[lk.did] = seq
+			}
+		case replayLookupHosting:
+			state, err := decodeHostingState(val)
+			if err != nil {
+				return ReplayBaselines{}, fmt.Errorf("syncstate: load applied hosting %s: %w", lk.did, err)
+			}
+			if state.Seq > baselines.Account[lk.did] {
+				baselines.Account[lk.did] = state.Seq
+			}
+		}
+	}
+	return baselines, nil
 }
 
 // LoadAppliedAccountSeq returns the highest #account seq whose row has

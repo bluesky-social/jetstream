@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/metastore"
@@ -77,6 +78,8 @@ func TestConfig_Validate(t *testing.T) {
 		{"missing CursorKey", func(c *Config) { c.CursorKey = "" }, "CursorKey"},
 		{"missing RelayURL", func(c *Config) { c.RelayURL = "" }, "RelayURL"},
 		{"missing Logger", func(c *Config) { c.Logger = nil }, "Logger"},
+		{"negative BatchSize", func(c *Config) { c.BatchSize = -1 }, "BatchSize"},
+		{"negative BatchTimeout", func(c *Config) { c.BatchTimeout = -time.Millisecond }, "BatchTimeout"},
 	}
 
 	for _, tc := range cases {

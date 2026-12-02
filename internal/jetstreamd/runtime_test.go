@@ -135,6 +135,23 @@ func TestOptionsValidateRejectsNegativeBackfillBatchSize(t *testing.T) {
 	require.ErrorContains(t, err, "BackfillBatchSize must be >= 0")
 }
 
+func TestOptionsValidateRejectsNegativeLiveBatchConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("size", func(t *testing.T) {
+		opts := testOptions(t)
+		opts.LiveBatchSize = -1
+		_, err := Build(t.Context(), opts)
+		require.ErrorContains(t, err, "LiveBatchSize must be >= 0")
+	})
+	t.Run("timeout", func(t *testing.T) {
+		opts := testOptions(t)
+		opts.LiveBatchTimeout = -time.Millisecond
+		_, err := Build(t.Context(), opts)
+		require.ErrorContains(t, err, "LiveBatchTimeout must be >= 0")
+	})
+}
+
 func TestOptionsValidateRejectsNegativeBackfillAsyncFlushWorkers(t *testing.T) {
 	t.Parallel()
 

@@ -12,6 +12,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/crashpoint"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/ingest/backfill"
+	"github.com/bluesky-social/jetstream/internal/ingest/live"
 	"github.com/bluesky-social/jetstream/internal/metastore"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/cockroachdb/pebble/vfs"
@@ -26,6 +27,8 @@ const (
 	DefaultBackfillMaxHosts           = 50_000
 	DefaultBackfillBatchSize          = 5_000
 	DefaultBackfillAsyncFlushWorkers  = 4
+	DefaultLiveBatchSize              = live.DefaultBatchSize
+	DefaultLiveBatchTimeout           = live.DefaultBatchTimeout
 	DefaultFailedRepoRetryInterval    = backfill.DefaultFailedRepoRetryInterval
 	DefaultFailedRepoRetryWorkers     = backfill.DefaultFailedRepoRetryWorkers
 	DefaultPendingRepoPassWorkers     = backfill.DefaultPendingRepoPassWorkers
@@ -78,6 +81,8 @@ type Options struct {
 	BackfillMaxActiveHosts         int
 	BackfillMaxHosts               int
 	BackfillBatchSize              int
+	LiveBatchSize                  int
+	LiveBatchTimeout               time.Duration
 	BackfillWorkers                int // retired; non-zero is warned and ignored
 	BackfillAsyncFlushWorkers      int
 	BootstrapLiveMaxSegmentBytes   int64
@@ -236,6 +241,20 @@ func (o Options) effectiveBackfillBatchSize() int {
 		return o.BackfillBatchSize
 	}
 	return DefaultBackfillBatchSize
+}
+
+func (o Options) effectiveLiveBatchSize() int {
+	if o.LiveBatchSize > 0 {
+		return o.LiveBatchSize
+	}
+	return DefaultLiveBatchSize
+}
+
+func (o Options) effectiveLiveBatchTimeout() time.Duration {
+	if o.LiveBatchTimeout > 0 {
+		return o.LiveBatchTimeout
+	}
+	return DefaultLiveBatchTimeout
 }
 
 func (o Options) effectiveSubscribeReadLogRetentionBytes() int {

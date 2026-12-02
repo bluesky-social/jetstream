@@ -480,6 +480,8 @@ func buildDisaggregated(ctx context.Context, opts Options, processLogger, logger
 			BackfillMaxHosts:               opts.effectiveBackfillMaxHosts(),
 			BackfillWorkers:                opts.BackfillWorkers,
 			BackfillBatchSize:              opts.effectiveBackfillBatchSize(),
+			LiveBatchSize:                  opts.effectiveLiveBatchSize(),
+			LiveBatchTimeout:               opts.effectiveLiveBatchTimeout(),
 			BackfillRetryBaseDelay:         opts.BackfillRetryBaseDelay,
 			BackfillRepos:                  opts.BackfillRepos,
 			MaxBackfillRepos:               opts.MaxBackfillRepos,

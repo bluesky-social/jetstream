@@ -77,6 +77,8 @@ func TestServeOptionsFromCLI_Defaults(t *testing.T) {
 	require.Equal(t, jetstreamd.DefaultBackfillMaxActiveHosts, opts.BackfillMaxActiveHosts)
 	require.Equal(t, jetstreamd.DefaultBackfillMaxHosts, opts.BackfillMaxHosts)
 	require.Equal(t, jetstreamd.DefaultBackfillBatchSize, opts.BackfillBatchSize)
+	require.Equal(t, jetstreamd.DefaultLiveBatchSize, opts.LiveBatchSize)
+	require.Equal(t, jetstreamd.DefaultLiveBatchTimeout, opts.LiveBatchTimeout)
 	require.Equal(t, 4, opts.BackfillAsyncFlushWorkers)
 	require.Empty(t, opts.BackfillRepos)
 	require.False(t, opts.SkipMergeDiscovery)
@@ -210,6 +212,8 @@ func TestServeOptionsFromCLI_Overrides(t *testing.T) {
 		"--backfill-max-active-hosts=23",
 		"--backfill-max-hosts=456",
 		"--backfill-batch-size=12345",
+		"--live-batch-size=64",
+		"--live-batch-timeout=25ms",
 		"--backfill-async-flush-workers=4",
 		"--backfill-repos=did:plc:aaa, did:plc:bbb",
 		"--skip-merge-discovery",
@@ -253,6 +257,8 @@ func TestServeOptionsFromCLI_Overrides(t *testing.T) {
 	require.Equal(t, 23, opts.BackfillMaxActiveHosts)
 	require.Equal(t, 456, opts.BackfillMaxHosts)
 	require.Equal(t, 12345, opts.BackfillBatchSize)
+	require.Equal(t, 64, opts.LiveBatchSize)
+	require.Equal(t, 25*time.Millisecond, opts.LiveBatchTimeout)
 	require.Equal(t, 4, opts.BackfillAsyncFlushWorkers)
 	require.Equal(t, []atmos.DID{"did:plc:aaa", "did:plc:bbb"}, opts.BackfillRepos)
 	require.True(t, opts.SkipMergeDiscovery)
@@ -305,6 +311,8 @@ func TestServeOptionsFromCLI_BackfillSchedulerEnv(t *testing.T) {
 	t.Setenv("JETSTREAM_BACKFILL_MAX_ACTIVE_HOSTS", "55")
 	t.Setenv("JETSTREAM_BACKFILL_MAX_HOSTS", "999")
 	t.Setenv("JETSTREAM_BACKFILL_BATCH_SIZE", "76543")
+	t.Setenv("JETSTREAM_LIVE_BATCH_SIZE", "128")
+	t.Setenv("JETSTREAM_LIVE_BATCH_TIMEOUT", "15ms")
 	t.Setenv("JETSTREAM_BACKFILL_ASYNC_FLUSH_WORKERS", "5")
 	t.Setenv("JETSTREAM_FAILED_REPO_RETRY_INTERVAL", "3h")
 	t.Setenv("JETSTREAM_RESYNC_INTERVAL", "1h")
@@ -319,6 +327,8 @@ func TestServeOptionsFromCLI_BackfillSchedulerEnv(t *testing.T) {
 	require.Equal(t, 55, opts.BackfillMaxActiveHosts)
 	require.Equal(t, 999, opts.BackfillMaxHosts)
 	require.Equal(t, 76543, opts.BackfillBatchSize)
+	require.Equal(t, 128, opts.LiveBatchSize)
+	require.Equal(t, 15*time.Millisecond, opts.LiveBatchTimeout)
 	require.Equal(t, 5, opts.BackfillAsyncFlushWorkers)
 	require.Equal(t, 3*time.Hour, opts.FailedRepoRetryInterval)
 	require.Equal(t, time.Hour, opts.ResyncInterval)
