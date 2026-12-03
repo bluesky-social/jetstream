@@ -280,6 +280,8 @@ func (o *Orchestrator) openBootstrapWriters(ctx context.Context, segmentsDir, li
 		OnEvent:           o.cfg.OnBootstrapLiveEvent,
 		ReconnectBackoff:  o.cfg.LiveReconnectBackoff,
 		Dial:              o.cfg.LiveDial,
+		BatchSize:         o.cfg.LiveBatchSize,
+		BatchTimeout:      o.cfg.LiveBatchTimeout,
 	}
 	if d := o.cfg.Disaggregated; d != nil {
 		// The direct sealer applies BootstrapLiveMaxSegmentBytes.

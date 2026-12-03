@@ -42,9 +42,10 @@ import (
 // cursorFirehose serves frames after the requested cursor, as a relay does,
 // and records every requested cursor.
 type cursorFirehose struct {
-	t      *testing.T
-	seqs   []int64
-	frames [][]byte
+	t           *testing.T
+	seqs        []int64
+	frames      [][]byte
+	beforeWrite func(context.Context, int64) error
 
 	mu      sync.Mutex
 	cursors []int64
@@ -76,6 +77,11 @@ func (f *cursorFirehose) handler() http.Handler {
 		for i, frame := range f.frames {
 			if f.seqs[i] <= cursor {
 				continue
+			}
+			if f.beforeWrite != nil {
+				if err := f.beforeWrite(r.Context(), f.seqs[i]); err != nil {
+					return
+				}
 			}
 			if err := conn.Write(r.Context(), websocket.MessageBinary, frame); err != nil {
 				return
@@ -214,19 +220,38 @@ func testSplitCommitRelayCursor(t *testing.T, kind storagefake.FaultKind) {
 		watch.Expect(u, upstream[u]...)
 	}
 
-	f := &cursorFirehose{
-		t:      t,
-		seqs:   []int64{1, 2, 3},
-		frames: [][]byte{id1Frame, encodeFrame(t, "#commit", commitBody), id3Frame},
-	}
-	srv := httptest.NewServer(f.handler())
-	t.Cleanup(srv.Close)
-
 	var (
 		hold     atomic.Bool
 		consumer atomic.Pointer[Consumer]
 	)
 	hold.Store(true)
+	f := &cursorFirehose{
+		t:      t,
+		seqs:   []int64{1, 2, 3},
+		frames: [][]byte{id1Frame, encodeFrame(t, "#commit", commitBody), id3Frame},
+		// Give the split commit a nonzero prior delivery watermark even
+		// with batching, so this still tests the exact cursor it freezes.
+		beforeWrite: func(ctx context.Context, seq int64) error {
+			if seq != 2 {
+				return nil
+			}
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				if c := consumer.Load(); c != nil && c.cursorValue() >= 1 {
+					return nil
+				}
+				select {
+				case <-tick.C:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		},
+	}
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+
 	db := storagefake.New(storagefake.Config{
 		RelayWatch: watch,
 		OnViolation: func(rev uint64, err error) {
@@ -338,7 +363,7 @@ func testSplitCommitRelayCursor(t *testing.T, kind storagefake.FaultKind) {
 	hold.Store(false)
 
 	cursor1 := committedCursor()
-	require.Less(t, cursor1, int64(2), "relay/cursor covers the split commit before all its rows committed")
+	require.Equal(t, int64(1), cursor1, "split-commit batches must retain the prior delivery's cursor")
 	rows1 := committedRows()
 
 	// Session 2: session start, then the consumer resumes the open block.

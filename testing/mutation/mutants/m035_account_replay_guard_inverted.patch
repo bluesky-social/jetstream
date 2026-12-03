@@ -26,12 +26,12 @@ diff --git a/internal/ingest/live/consumer.go b/internal/ingest/live/consumer.go
 index c85366e..d74fd28 100644
 --- a/internal/ingest/live/consumer.go
 +++ b/internal/ingest/live/consumer.go
-@@ -250,7 +250,7 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
+@@ -301,7 +301,7 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
  // because a later pipelined event can stage it before its own rows land, and
  // consulting it would drop a legitimate intermediate event.
- func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segment.Event) (bool, error) {
+ func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segment.Event, appliedSeqs map[atmos.DID]int64) bool {
 -	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindAccount {
 +	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind == segment.KindAccount {
- 		return false, nil
+ 		return false
  	}
- 	did := atmos.DID(segEvts[0].DID)
+ 	appliedSeq := appliedSeqs[atmos.DID(segEvts[0].DID)]

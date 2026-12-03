@@ -46,6 +46,7 @@ func TestNewMetrics_RegistersAllSeries(t *testing.T) {
 		"jetstream_livestream_replayed_account_events_dropped_total",
 		"jetstream_livestream_upstream_cursor",
 		"jetstream_livestream_last_seen_upstream_event_timestamp_seconds",
+		"jetstream_livestream_upstream_event_timestamp_seconds",
 	} {
 		_, ok := names[want]
 		require.True(t, ok, "missing metric %s", want)
@@ -125,4 +126,26 @@ func TestMetrics_LastSeenUpstreamEvent(t *testing.T) {
 
 	require.True(t, metrics.LastSeenUpstreamEvent().Equal(time.Unix(seen.Unix(), 0).UTC()))
 	require.InDelta(t, float64(seen.Unix()), testutil.ToFloat64(metrics.LastSeenUpstreamEventTimestamp), 0)
+}
+
+func TestMetrics_UpstreamEventTime(t *testing.T) {
+	t.Parallel()
+
+	metrics := NewMetrics(prometheus.NewRegistry())
+	require.Zero(t, testutil.ToFloat64(metrics.UpstreamEventTimestamp))
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	lagged := now.Add(-15 * time.Minute)
+	metrics.NoteUpstreamEventTime(lagged, now)
+	require.InDelta(t, float64(lagged.Unix()), testutil.ToFloat64(metrics.UpstreamEventTimestamp), 0)
+
+	// Future timestamps from clock-skewed PDSs clamp to local now.
+	metrics.NoteUpstreamEventTime(now.Add(2*time.Hour), now)
+	require.InDelta(t, float64(now.Unix()), testutil.ToFloat64(metrics.UpstreamEventTimestamp), 0)
+
+	// Zero and pre-epoch timestamps do not overwrite the gauge.
+	metrics.NoteUpstreamEventTime(time.Time{}, now)
+	metrics.NoteUpstreamEventTime(time.Unix(0, 0).UTC(), now)
+	metrics.NoteUpstreamEventTime(time.Unix(-10, 0).UTC(), now)
+	require.InDelta(t, float64(now.Unix()), testutil.ToFloat64(metrics.UpstreamEventTimestamp), 0)
 }

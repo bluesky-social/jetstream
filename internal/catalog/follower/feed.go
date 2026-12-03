@@ -143,7 +143,7 @@ func (f *Follower) feed(ctx context.Context) error {
 		f.cfg.Metrics.fedEvents(len(out))
 		f.fedAt.Store(now.UnixNano())
 		for i := range out {
-			f.cfg.Metrics.observeVisibility(now.Sub(time.UnixMicro(out[i].WitnessedAt)).Seconds())
+			f.cfg.Metrics.observeVisibility(out[i].Kind == segment.KindCreateResync, now.Sub(time.UnixMicro(out[i].WitnessedAt)).Seconds())
 		}
 		fed += len(out)
 		window = window[:0]

@@ -113,6 +113,12 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	if opts.BackfillBatchSize < 0 {
 		return nil, fmt.Errorf("serve: --backfill-batch-size must be >= 0 (BackfillBatchSize must be >= 0), got %d", opts.BackfillBatchSize)
 	}
+	if opts.LiveBatchSize < 0 {
+		return nil, fmt.Errorf("serve: --live-batch-size must be >= 0 (LiveBatchSize must be >= 0), got %d", opts.LiveBatchSize)
+	}
+	if opts.LiveBatchTimeout < 0 {
+		return nil, fmt.Errorf("serve: --live-batch-timeout must be >= 0 (LiveBatchTimeout must be >= 0), got %s", opts.LiveBatchTimeout)
+	}
 	if opts.BackfillAsyncFlushWorkers < 0 {
 		return nil, fmt.Errorf("serve: --backfill-async-flush-workers must be >= 0 (BackfillAsyncFlushWorkers must be >= 0), got %d", opts.BackfillAsyncFlushWorkers)
 	}
@@ -437,6 +443,8 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 			BackfillWorkers:                opts.BackfillWorkers,
 			BackfillNewHostClient:          backfillNewHostClient,
 			BackfillBatchSize:              opts.effectiveBackfillBatchSize(),
+			LiveBatchSize:                  opts.effectiveLiveBatchSize(),
+			LiveBatchTimeout:               opts.effectiveLiveBatchTimeout(),
 			BackfillAsyncFlushWorkers:      opts.BackfillAsyncFlushWorkers,
 			ReadLogRetentionBytes:          int64(opts.effectiveSubscribeReadLogRetentionBytes()),
 			BootstrapLiveMaxSegmentBytes:   opts.BootstrapLiveMaxSegmentBytes,

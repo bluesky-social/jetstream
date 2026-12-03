@@ -79,9 +79,12 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			MaxSegmentBytes:       o.cfg.SteadyMaxSegmentBytes,
 			OnEvent:               o.cfg.OnEvent,
 			OnUpstreamEventSeen:   o.cfg.LiveMetrics.NoteLastSeenUpstreamEvent,
+			OnUpstreamEventTime:   o.cfg.LiveMetrics.NoteUpstreamEventTime,
 			Namespace:             catalog.Main,
 			ReconnectBackoff:      o.cfg.LiveReconnectBackoff,
 			Dial:                  o.cfg.LiveDial,
+			BatchSize:             o.cfg.LiveBatchSize,
+			BatchTimeout:          o.cfg.LiveBatchTimeout,
 
 			SegmentIOFaultInjector: o.cfg.SegmentIOFaultInjector,
 		}

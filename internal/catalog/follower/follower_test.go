@@ -8,7 +8,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bluesky-social/jetstream/internal/catalog"
@@ -16,6 +18,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/lifecycle"
 	"github.com/bluesky-social/jetstream/internal/metastore"
 	"github.com/bluesky-social/jetstream/internal/storagefake"
+	"github.com/bluesky-social/jetstream/segment"
 )
 
 // Seqs folded, and even sealed, between two ticks reach the log through
@@ -425,4 +428,84 @@ func TestFollower_CompactionDeadline(t *testing.T) {
 	_, ok = f.NextCompactionAt()
 	require.False(t, ok)
 	require.NoError(t, f.Ready(ctx))
+}
+
+// Event visibility latency splits bulk resync/retry replacement rows
+// (KindCreateResync) from live firehose events so large resyncs do not skew
+// live-tail latency percentiles.
+func TestFollower_VisibilityLatencyLabelsLiveAndBulk(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.setPhase(lifecycle.PhaseSteadyState)
+
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	reg := prometheus.NewRegistry()
+	metrics := follower.NewMetrics(reg)
+
+	readHist := func() map[string]*dto.Histogram {
+		mfs, err := reg.Gather()
+		require.NoError(t, err)
+		for _, mf := range mfs {
+			if mf.GetName() != "jetstream_event_visibility_latency_seconds" {
+				continue
+			}
+			got := make(map[string]*dto.Histogram, len(mf.GetMetric()))
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "class" {
+						got[lp.GetValue()] = m.GetHistogram()
+					}
+				}
+			}
+			return got
+		}
+		t.Fatal("missing jetstream_event_visibility_latency_seconds metric family")
+		return nil
+	}
+
+	// Both classes are pre-initialized at startup with zero observations.
+	initial := readHist()
+	require.Len(t, initial, 2)
+	require.Zero(t, initial["live"].GetSampleCount())
+	require.Zero(t, initial["bulk"].GetSampleCount())
+
+	f, err := follower.New(follower.Config{
+		DB: r.db, Blob: r.blob, ArchiveID: testArchiveID,
+		Metrics: metrics, ReadConcurrency: 4,
+		Now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	ctx := t.Context()
+	require.NoError(t, f.Refresh(ctx))
+
+	liveAt := now.Add(-50 * time.Millisecond).UnixMicro()
+	bulkAt := now.Add(-5 * time.Second).UnixMicro()
+	events := []segment.Event{
+		{Seq: 1, WitnessedAt: liveAt, Kind: segment.KindCreate, DID: "did:plc:a", Collection: "app.bsky.feed.post", Rkey: "1", Rev: "r1", Payload: []byte{0xa0}},
+		{Seq: 2, WitnessedAt: liveAt, Kind: segment.KindIdentity, DID: "did:plc:a", Payload: []byte{0xa0}},
+		{Seq: 3, WitnessedAt: liveAt, Kind: segment.KindAccount, DID: "did:plc:a", Payload: []byte{0xa0}},
+		{Seq: 4, WitnessedAt: liveAt, Kind: segment.KindSync, DID: "did:plc:b", Rev: "r2"},
+		{Seq: 5, WitnessedAt: bulkAt, Kind: segment.KindCreateResync, DID: "did:plc:b", Collection: "app.bsky.feed.post", Rkey: "1", Rev: "r2", Payload: []byte{0xa0}},
+		{Seq: 6, WitnessedAt: bulkAt, Kind: segment.KindCreateResync, DID: "did:plc:b", Collection: "app.bsky.feed.post", Rkey: "2", Rev: "r2", Payload: []byte{0xa0}},
+	}
+	b, err := segment.NewBlockBuilder(len(events))
+	require.NoError(t, err)
+	for _, ev := range events {
+		_, err := b.Append(ev)
+		require.NoError(t, err)
+	}
+	frame, _ := b.Encode()
+	_, err = r.s.CommitHotBatch(ctx, catalog.HotBatch{
+		FirstSeq: 1, LastSeq: uint64(len(events)),
+		MinWitnessedUS: bulkAt, MaxWitnessedUS: liveAt,
+		Frame: frame,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, f.Refresh(ctx))
+	after := readHist()
+	require.Equal(t, uint64(4), after["live"].GetSampleCount())
+	require.InDelta(t, 4*0.05, after["live"].GetSampleSum(), 1e-6)
+	require.Equal(t, uint64(2), after["bulk"].GetSampleCount())
+	require.InDelta(t, 2*5.0, after["bulk"].GetSampleSum(), 1e-6)
 }

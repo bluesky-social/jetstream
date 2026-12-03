@@ -302,24 +302,13 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
 // only a backward-compatible fallback: pending hosting state cannot be used
 // because a later pipelined event can stage it before its own rows land, and
 // consulting it would drop a legitimate intermediate event.
-func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segment.Event) (bool, error) {
+func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segment.Event, appliedSeqs map[atmos.DID]int64) bool {
 	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindAccount {
-		return false, nil
+		return false
 	}
-	did := atmos.DID(segEvts[0].DID)
-	appliedSeq, err := c.cfg.SyncStateStore.LoadAppliedAccountSeq(ctx, did)
-	if err != nil {
-		return false, fmt.Errorf("livestream: account replay guard: %w", err)
-	}
-	state, err := c.cfg.SyncStateStore.LoadAppliedHosting(ctx, did)
-	if err != nil {
-		return false, fmt.Errorf("livestream: account replay guard: %w", err)
-	}
-	if state != nil && state.Seq > appliedSeq {
-		appliedSeq = state.Seq
-	}
+	appliedSeq := appliedSeqs[atmos.DID(segEvts[0].DID)]
 	if appliedSeq == 0 || segEvts[0].UpstreamRelayCursor > appliedSeq {
-		return false, nil
+		return false
 	}
 	c.cfg.Metrics.incReplayedAccountEventsDropped()
 	c.logger.WarnContext(ctx, "dropped replayed account event",
@@ -327,7 +316,7 @@ func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segme
 		"seq", segEvts[0].UpstreamRelayCursor,
 		"applied_seq", appliedSeq,
 	)
-	return true, nil
+	return true
 }
 
 // dropReplayedIdentityEvent prevents duplicate identity rows on relay replay
@@ -339,16 +328,13 @@ func (c *Consumer) dropReplayedAccountEvent(ctx context.Context, segEvts []segme
 // membership set. This also drops a previously missing event if it reappears
 // below a newer applied seq; relay gaps are counted and logged when observed.
 // Zero means no identity row has been applied.
-func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segment.Event) (bool, error) {
+func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segment.Event, appliedSeqs map[atmos.DID]int64) bool {
 	if c.cfg.SyncStateStore == nil || len(segEvts) != 1 || segEvts[0].Kind != segment.KindIdentity {
-		return false, nil
+		return false
 	}
-	applied, err := c.cfg.SyncStateStore.LoadAppliedIdentitySeq(ctx, atmos.DID(segEvts[0].DID))
-	if err != nil {
-		return false, fmt.Errorf("livestream: identity replay guard: %w", err)
-	}
+	applied := appliedSeqs[atmos.DID(segEvts[0].DID)]
 	if applied == 0 || segEvts[0].UpstreamRelayCursor > applied {
-		return false, nil
+		return false
 	}
 	c.cfg.Metrics.incReplayedIdentityEventsDropped()
 	c.logger.WarnContext(ctx, "dropped replayed identity event",
@@ -356,7 +342,7 @@ func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segm
 		"seq", segEvts[0].UpstreamRelayCursor,
 		"applied_seq", applied,
 	)
-	return true, nil
+	return true
 }
 
 // cursorValue returns the safe-to-persist upstream cursor: atmos's
@@ -510,9 +496,14 @@ func (c *Consumer) Run(ctx context.Context) error {
 	)
 
 	opts := streaming.Options{
-		URL:       wsURL,
-		Cursor:    gt.Some(startCursor),
-		BatchSize: gt.Some(1),
+		URL:    wsURL,
+		Cursor: gt.Some(startCursor),
+		// Collect up to BatchSize events per delivery while bounding idle
+		// latency with BatchTimeout (instead of atmos's 500ms default).
+		// Under backlog, atmos fills BatchSize directly from its verified
+		// queue without waiting for the timer.
+		BatchSize:    gt.Some(c.cfg.BatchSize),
+		BatchTimeout: gt.Some(c.cfg.BatchTimeout),
 		// Verifier is supplied by the caller via livestream.Config; the
 		// streaming layer would otherwise auto-attach an in-memory verifier
 		// that doesn't survive restart. cmd/jetstream constructs ours with
@@ -686,12 +677,43 @@ func (c *Consumer) noteStreamError(ctx context.Context, err error) {
 // processBatch writes one batch of decoded events into the writer.
 func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) error {
 	return obs.Span(ctx, func(ctx context.Context) error {
-		witnessed := c.cfg.now()
-		witnessedAt := witnessed.UnixMicro()
+		var baselines syncstate.ReplayBaselines
+		if ss := c.cfg.SyncStateStore; ss != nil {
+			var identDIDs, acctDIDs []atmos.DID
+			for _, evt := range batch {
+				// Match ConvertEvent's envelope precedence so we only
+				// look up DIDs that can reach the replay guards.
+				switch {
+				case evt.Resync != streaming.ResyncNone && evt.Sync == nil:
+				case evt.Commit != nil:
+				case evt.Identity != nil:
+					identDIDs = append(identDIDs, atmos.DID(evt.Identity.DID))
+				case evt.Account != nil:
+					acctDIDs = append(acctDIDs, atmos.DID(evt.Account.DID))
+				}
+			}
+			if len(identDIDs) > 0 || len(acctDIDs) > 0 {
+				var err error
+				baselines, err = ss.LoadReplayBaselines(ctx, identDIDs, acctDIDs)
+				if err != nil {
+					return fmt.Errorf("livestream: replay guard: %w", err)
+				}
+			}
+		}
+		var (
+			lastUpstreamTime string
+			lastUpstreamNow  time.Time
+		)
 
 		for _, evt := range batch {
 			c.cfg.Metrics.incEventsReceived()
 			c.settleSyncState(evt)
+
+			// Sample after LoadReplayBaselines so slow metadata reads do
+			// not stamp stale timestamps and large batches do not flatten
+			// every event onto a single time_us plateau.
+			witnessed := c.cfg.now()
+			witnessedAt := witnessed.UnixMicro()
 
 			segEvts, err := ConvertEvent(evt, witnessedAt)
 			dme, isDropped := errors.AsType[*DroppedOpsError](err)
@@ -788,20 +810,24 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				continue
 			}
 
-			if c.cfg.OnUpstreamEventSeen != nil && evt.Resync == streaming.ResyncNone && len(segEvts) > 0 {
-				c.cfg.OnUpstreamEventSeen(witnessed)
+			if evt.Resync == streaming.ResyncNone && len(segEvts) > 0 {
+				if c.cfg.OnUpstreamEventSeen != nil {
+					c.cfg.OnUpstreamEventSeen(witnessed)
+				}
+				if c.cfg.OnUpstreamEventTime != nil {
+					if raw := rawUpstreamEventTime(evt); raw != "" {
+						lastUpstreamTime = raw
+						lastUpstreamNow = witnessed
+					}
+				}
 			}
 
-			if replayed, err := c.dropReplayedAccountEvent(ctx, segEvts); err != nil {
-				return err
-			} else if replayed {
+			if c.dropReplayedAccountEvent(ctx, segEvts, baselines.Account) {
 				c.noteUpstreamSeq(evt.Seq)
 				continue
 			}
 
-			if replayed, err := c.dropReplayedIdentityEvent(ctx, segEvts); err != nil {
-				return err
-			} else if replayed {
+			if c.dropReplayedIdentityEvent(ctx, segEvts, baselines.Identity) {
 				c.noteUpstreamSeq(evt.Seq)
 				continue
 			}
@@ -857,6 +883,19 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				if err != nil {
 					return fmt.Errorf("livestream: append: %w", err)
 				}
+				var applied map[atmos.DID]int64
+				switch segEvts[i].Kind {
+				case segment.KindIdentity:
+					applied = baselines.Identity
+				case segment.KindAccount:
+					applied = baselines.Account
+				}
+				if applied != nil {
+					// Retain this append even if its durable commit clears
+					// promoted state before a later event in this batch.
+					did := atmos.DID(segEvts[i].DID)
+					applied[did] = max(applied[did], segEvts[i].UpstreamRelayCursor)
+				}
 				c.maybeTriggerCompaction()
 
 				// Forward to downstream subscribers AFTER durable append.
@@ -881,8 +920,30 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 			c.noteUpstreamSeq(evt.Seq)
 		}
 
+		if lastUpstreamTime != "" {
+			if ts, err := time.Parse(time.RFC3339Nano, lastUpstreamTime); err == nil {
+				c.cfg.OnUpstreamEventTime(ts, lastUpstreamNow)
+			}
+		}
 		return nil
 	})
+}
+
+// rawUpstreamEventTime returns the raw RFC3339 Time string carried by a normal
+// subscribeRepos event envelope, following ConvertEvent's envelope precedence.
+func rawUpstreamEventTime(evt streaming.Event) string {
+	switch {
+	case evt.Commit != nil:
+		return evt.Commit.Time
+	case evt.Identity != nil:
+		return evt.Identity.Time
+	case evt.Account != nil:
+		return evt.Account.Time
+	case evt.Sync != nil:
+		return evt.Sync.Time
+	default:
+		return ""
+	}
 }
 
 func (c *Consumer) maybeTriggerCompaction() {

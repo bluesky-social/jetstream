@@ -145,6 +145,13 @@ type Config struct {
 	// leaves the backfill package on its default.
 	BackfillBatchSize int
 
+	// LiveBatchSize and LiveBatchTimeout control how many upstream firehose
+	// events atmos collects into one live consumer delivery and how long a
+	// partial batch waits before flushing. Zero leaves the live package on its
+	// defaults.
+	LiveBatchSize    int
+	LiveBatchTimeout time.Duration
+
 	// BackfillAsyncFlushWorkers enables async segment flush compression for
 	// the bootstrap backfill writer only. Zero keeps synchronous flushing.
 	BackfillAsyncFlushWorkers int
@@ -358,6 +365,12 @@ func (c *Config) validate() error {
 	}
 	if c.BackfillBatchSize < 0 {
 		return fmt.Errorf("%w: BackfillBatchSize must be >= 0", ErrInvalidConfig)
+	}
+	if c.LiveBatchSize < 0 {
+		return fmt.Errorf("%w: LiveBatchSize must be >= 0", ErrInvalidConfig)
+	}
+	if c.LiveBatchTimeout < 0 {
+		return fmt.Errorf("%w: LiveBatchTimeout must be >= 0", ErrInvalidConfig)
 	}
 	if c.BackfillAsyncFlushWorkers < 0 {
 		return fmt.Errorf("%w: BackfillAsyncFlushWorkers must be >= 0", ErrInvalidConfig)

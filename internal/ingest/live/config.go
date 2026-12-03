@@ -166,6 +166,12 @@ type Config struct {
 	// not trigger this hook.
 	OnUpstreamEventSeen func(time.Time)
 
+	// OnUpstreamEventTime is called at most once per batch with the parsed
+	// upstream RFC3339 Time carried by the last normal subscribeRepos event in
+	// that batch, alongside the local witness time. Like OnUpstreamEventSeen,
+	// only steady-state live ingest wires this; resyncs do not trigger it.
+	OnUpstreamEventTime func(eventTime, now time.Time)
+
 	// Catalog and Namespace are forwarded to the inner ingest.Writer. See
 	// internal/ingest.Config.Catalog for the contract. Optional.
 	Catalog   ingest.SegmentCatalog
@@ -183,6 +189,14 @@ type Config struct {
 	// when that block froze. Bootstrap uses it for bootstrap_live.
 	// SegmentsDir is unused and SeqKey must be Namespace's catalog.SeqKey.
 	Direct *ingest.DirectConfig
+
+	// BatchSize is the maximum number of upstream events atmos collects into
+	// one delivery before invoking processBatch. Zero uses DefaultBatchSize.
+	BatchSize int
+
+	// BatchTimeout bounds how long atmos holds a partial batch before
+	// delivering it. Zero uses DefaultBatchTimeout.
+	BatchTimeout time.Duration
 
 	// now is overridable for tests; production uses time.Now.
 	now func() time.Time
@@ -221,10 +235,32 @@ func (c *Config) validate() error {
 	if c.Verifier == nil {
 		return fmt.Errorf("%w: Verifier is required", ErrInvalidConfig)
 	}
+	if c.BatchSize < 0 {
+		return fmt.Errorf("%w: BatchSize must be non-negative", ErrInvalidConfig)
+	}
+	if c.BatchTimeout < 0 {
+		return fmt.Errorf("%w: BatchTimeout must be non-negative", ErrInvalidConfig)
+	}
 	return nil
 }
 
+const (
+	// DefaultBatchSize is the default maximum number of upstream events atmos
+	// collects into one delivery before invoking processBatch.
+	DefaultBatchSize = 256
+
+	// DefaultBatchTimeout is the default maximum time atmos holds a partial
+	// batch before delivering it.
+	DefaultBatchTimeout = 10 * time.Millisecond
+)
+
 func (c *Config) applyDefaults() {
+	if c.BatchSize == 0 {
+		c.BatchSize = DefaultBatchSize
+	}
+	if c.BatchTimeout == 0 {
+		c.BatchTimeout = DefaultBatchTimeout
+	}
 	if c.now == nil {
 		c.now = time.Now
 	}

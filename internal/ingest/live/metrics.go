@@ -30,6 +30,7 @@ type Metrics struct {
 	ReplayedIdentityDrop           prometheus.Counter
 	UpstreamCursor                 prometheus.Gauge
 	LastSeenUpstreamEventTimestamp prometheus.Gauge
+	UpstreamEventTimestamp         prometheus.Gauge
 
 	lastSeenUpstreamEventUnix atomic.Int64
 }
@@ -149,12 +150,18 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "last_seen_upstream_event_timestamp_seconds",
 			Help: "Unix timestamp in seconds when steady-state live ingest last observed an upstream subscribeRepos event.",
 		}),
+		UpstreamEventTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
+			Name: "upstream_event_timestamp_seconds",
+			Help: "Unix timestamp in seconds carried by the last steady-state upstream subscribeRepos event (sampled once per batch, clamped to local wall-clock time). Subtract from time() to measure live ingestion lag.",
+		}),
 	}
 	reg.MustRegister(
 		m.EventsReceived, m.Reconnects, m.DialRejections,
 		m.DecodeErrors, m.SequenceGaps, m.SequenceGapMissedSeqs,
 		m.UnknownEvents, m.VerifyQueueDrops, m.StreamErrorFrames, m.StaleResyncsDropped,
-		m.ReplayedAccountsDrop, m.ReplayedIdentityDrop, m.UpstreamCursor, m.LastSeenUpstreamEventTimestamp,
+		m.ReplayedAccountsDrop, m.ReplayedIdentityDrop, m.UpstreamCursor,
+		m.LastSeenUpstreamEventTimestamp, m.UpstreamEventTimestamp,
 	)
 	return m
 }
@@ -260,6 +267,24 @@ func (m *Metrics) NoteLastSeenUpstreamEvent(t time.Time) {
 	sec := t.Unix()
 	m.lastSeenUpstreamEventUnix.Store(sec)
 	m.LastSeenUpstreamEventTimestamp.Set(float64(sec))
+}
+
+// NoteUpstreamEventTime records the upstream timestamp carried by a normal
+// steady-state firehose event. Future timestamps are clamped to now so a
+// clock-skewed PDS cannot produce negative lag or mask real backlog; zero or
+// pre-epoch timestamps are ignored.
+func (m *Metrics) NoteUpstreamEventTime(eventTime, now time.Time) {
+	if m == nil || eventTime.IsZero() {
+		return
+	}
+	if !now.IsZero() && eventTime.After(now) {
+		eventTime = now
+	}
+	sec := eventTime.Unix()
+	if sec <= 0 {
+		return
+	}
+	m.UpstreamEventTimestamp.Set(float64(sec))
 }
 
 // LastSeenUpstreamEvent returns the last timestamp recorded by

@@ -264,6 +264,18 @@ func serveCommand() *cli.Command {
 				Value:   jetstreamd.DefaultBackfillBatchSize,
 			},
 			&cli.IntFlag{
+				Name:    "live-batch-size",
+				Usage:   "Maximum upstream firehose events collected per live consumer batch. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_LIVE_BATCH_SIZE"),
+				Value:   jetstreamd.DefaultLiveBatchSize,
+			},
+			&cli.DurationFlag{
+				Name:    "live-batch-timeout",
+				Usage:   "Maximum time to hold a partial live firehose batch before processing it. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_LIVE_BATCH_TIMEOUT"),
+				Value:   jetstreamd.DefaultLiveBatchTimeout,
+			},
+			&cli.IntFlag{
 				Name:    "backfill-async-flush-workers",
 				Usage:   "Async compression workers for bootstrap backfill segment flushes. 0 disables async flushing.",
 				Sources: cli.EnvVars("JETSTREAM_BACKFILL_ASYNC_FLUSH_WORKERS"),
@@ -719,6 +731,8 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		BackfillMaxActiveHosts:         cmd.Int("backfill-max-active-hosts"),
 		BackfillMaxHosts:               cmd.Int("backfill-max-hosts"),
 		BackfillBatchSize:              cmd.Int("backfill-batch-size"),
+		LiveBatchSize:                  cmd.Int("live-batch-size"),
+		LiveBatchTimeout:               cmd.Duration("live-batch-timeout"),
 		BackfillAsyncFlushWorkers:      cmd.Int("backfill-async-flush-workers"),
 		BackfillRepos:                  backfillRepos,
 		SkipMergeDiscovery:             skipMergeDiscovery,

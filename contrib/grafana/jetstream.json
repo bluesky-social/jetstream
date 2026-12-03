@@ -460,7 +460,7 @@
       "id": 6,
       "type": "stat",
       "title": "Upstream freshness",
-      "description": "Seconds since the writer's live consumer last saw an upstream event. In disaggregated mode only the leader consumes the firehose, so followers are excluded. No data until steady state.",
+      "description": "Seconds behind the upstream firehose: time() minus the upstream event timestamp (falling back to local last-seen time on pre-v0.4.7 pods). Catches both backlog lag and silent stalls. Leader only; no data until steady state.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -522,7 +522,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max((time() - jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0) and on (job, instance, pod) (jetstream_leader_is_leader{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} == 1))",
+          "expr": "max((((time() - jetstream_livestream_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0)) or ((time() - jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0))) and on (job, instance, pod) (jetstream_leader_is_leader{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} == 1))",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -867,7 +867,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(histogram_quantile(0.99, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}[$__rate_interval]))))",
+          "expr": "max(histogram_quantile(0.99, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\",class!=\"bulk\"}[$__rate_interval]))))",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -3122,7 +3122,7 @@
       "id": 1012,
       "type": "timeseries",
       "title": "Event visibility latency",
-      "description": "Per pod: follower readable-log append time minus the event's witnessed_at. Covers hot-batch admission, the PostgreSQL commit, NOTIFY, and the follower's refresh. This is what a live subscriber on that pod waits.",
+      "description": "Per pod: follower readable-log append time minus the event's witnessed_at. Live p50/p99 exclude bulk resync/retry replacement rows (class!=\"bulk\"), which share one pre-admission witnessed_at and are plotted separately as bulk p99.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3227,7 +3227,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.5, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\",class!=\"bulk\"}[$__rate_interval])))",
           "legendFormat": "{{pod}} p50",
           "refId": "A",
           "range": true,
@@ -3238,9 +3238,20 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\",class!=\"bulk\"}[$__rate_interval])))",
           "legendFormat": "{{pod}} p99",
           "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (pod, le) (rate(jetstream_event_visibility_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\",class=\"bulk\"}[$__rate_interval])))",
+          "legendFormat": "{{pod}} bulk p99",
+          "refId": "C",
           "range": true,
           "instant": false
         }
