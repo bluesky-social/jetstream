@@ -24,7 +24,8 @@ type Metrics struct {
 	RefreshErrors     prometheus.Counter
 	NotifyReceived    prometheus.Counter
 	ListenErrors      prometheus.Counter
-	VisibilityLatency prometheus.Histogram
+	VisibilityLatency *prometheus.HistogramVec
+	visLive, visBulk  prometheus.Observer
 
 	// FeedLag is how many seqs the readable log trails the mirror by.
 	FeedLag    prometheus.GaugeFunc
@@ -73,12 +74,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "listen_errors_total",
 			Help: "Failed or dropped LISTEN connections; the follower polls until it reconnects.",
 		}),
-		VisibilityLatency: prometheus.NewHistogram(prometheus.HistogramOpts{
+		VisibilityLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,
 			Name:      "event_visibility_latency_seconds",
-			Help:      "Follower readable-log append time minus the event's witnessed_at, per pod.",
+			Help:      "Follower readable-log append time minus the event's witnessed_at, per pod and admission class (live firehose vs bulk resync/retry replacement rows).",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 16),
-		}),
+		}, []string{"class"}),
 		FeedPhase: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name:    "feed_phase_duration_seconds",
@@ -99,6 +100,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m.Lag = gaugeFunc(&m.lag, "lag_seconds", "Now minus the start of the follower's last successful refresh.")
 	m.RefreshRunning = gaugeFunc(&m.refreshRunning, "refresh_running_seconds", "How long the follower's in-flight refresh has been running; 0 between refreshes.")
 	m.FeedLag = gaugeFunc(&m.feedLag, "feed_lag_events", "The mirror's Main tip minus the readable log's tip.")
+	m.visLive = m.VisibilityLatency.WithLabelValues("live")
+	m.visBulk = m.VisibilityLatency.WithLabelValues("bulk")
 	reg.MustRegister(m.Revision, m.Lag, m.RefreshRunning, m.RefreshDuration,
 		m.RefreshPhase, m.RefreshErrors, m.NotifyReceived, m.ListenErrors,
 		m.VisibilityLatency, m.FeedLag, m.FeedPhase, m.FeedEvents, m.FeedErrors)
@@ -161,10 +164,15 @@ func (m *Metrics) listenFailed() {
 	}
 }
 
-func (m *Metrics) observeVisibility(seconds float64) {
-	if m != nil {
-		m.VisibilityLatency.Observe(seconds)
+func (m *Metrics) observeVisibility(bulk bool, seconds float64) {
+	if m == nil {
+		return
 	}
+	if bulk {
+		m.visBulk.Observe(seconds)
+		return
+	}
+	m.visLive.Observe(seconds)
 }
 
 func (m *Metrics) observeFeedPhase(phase string, seconds float64) {
