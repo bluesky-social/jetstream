@@ -700,6 +700,10 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				}
 			}
 		}
+		var (
+			lastUpstreamTime string
+			lastUpstreamNow  time.Time
+		)
 
 		for _, evt := range batch {
 			c.cfg.Metrics.incEventsReceived()
@@ -806,8 +810,16 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 				continue
 			}
 
-			if c.cfg.OnUpstreamEventSeen != nil && evt.Resync == streaming.ResyncNone && len(segEvts) > 0 {
-				c.cfg.OnUpstreamEventSeen(witnessed)
+			if evt.Resync == streaming.ResyncNone && len(segEvts) > 0 {
+				if c.cfg.OnUpstreamEventSeen != nil {
+					c.cfg.OnUpstreamEventSeen(witnessed)
+				}
+				if c.cfg.OnUpstreamEventTime != nil {
+					if raw := rawUpstreamEventTime(evt); raw != "" {
+						lastUpstreamTime = raw
+						lastUpstreamNow = witnessed
+					}
+				}
 			}
 
 			if c.dropReplayedAccountEvent(ctx, segEvts, baselines.Account) {
@@ -908,8 +920,30 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 			c.noteUpstreamSeq(evt.Seq)
 		}
 
+		if lastUpstreamTime != "" {
+			if ts, err := time.Parse(time.RFC3339Nano, lastUpstreamTime); err == nil {
+				c.cfg.OnUpstreamEventTime(ts, lastUpstreamNow)
+			}
+		}
 		return nil
 	})
+}
+
+// rawUpstreamEventTime returns the raw RFC3339 Time string carried by a normal
+// subscribeRepos event envelope, following ConvertEvent's envelope precedence.
+func rawUpstreamEventTime(evt streaming.Event) string {
+	switch {
+	case evt.Commit != nil:
+		return evt.Commit.Time
+	case evt.Identity != nil:
+		return evt.Identity.Time
+	case evt.Account != nil:
+		return evt.Account.Time
+	case evt.Sync != nil:
+		return evt.Sync.Time
+	default:
+		return ""
+	}
 }
 
 func (c *Consumer) maybeTriggerCompaction() {

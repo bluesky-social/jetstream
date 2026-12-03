@@ -460,7 +460,7 @@
       "id": 6,
       "type": "stat",
       "title": "Upstream freshness",
-      "description": "Seconds since the writer's live consumer last saw an upstream event. In disaggregated mode only the leader consumes the firehose, so followers are excluded. No data until steady state.",
+      "description": "Seconds behind the upstream firehose: time() minus the upstream event timestamp (falling back to local last-seen time on pre-v0.4.7 pods). Catches both backlog lag and silent stalls. Leader only; no data until steady state.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -522,7 +522,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max((time() - jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0) and on (job, instance, pod) (jetstream_leader_is_leader{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} == 1))",
+          "expr": "max((((time() - jetstream_livestream_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0)) or ((time() - jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"}) and (jetstream_livestream_last_seen_upstream_event_timestamp_seconds{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} > 0))) and on (job, instance, pod) (jetstream_leader_is_leader{job=~\"$job\",instance=~\"$instance\",pod=~\"$pod\"} == 1))",
           "legendFormat": "",
           "refId": "A",
           "range": true,

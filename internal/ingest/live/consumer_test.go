@@ -228,6 +228,54 @@ func TestProcessBatch_DoesNotObserveDataResyncs(t *testing.T) {
 	require.Zero(t, observed.Load())
 }
 
+func TestProcessBatch_ReportsUpstreamEventTimeOncePerBatch(t *testing.T) {
+	t.Parallel()
+
+	st := newTestStore(t)
+	seenAt := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	var gotEvent, gotNow atomic.Int64
+
+	c, err := Open(Config{
+		SegmentsDir: filepath.Join(t.TempDir(), "live_segments"),
+		Store:       st,
+		SeqKey:      "live_segments/seq/next",
+		CursorKey:   "relay/cursor",
+		RelayURL:    "https://example.invalid",
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Verifier:    newTestVerifier(t),
+		now:         func() time.Time { return seenAt },
+		OnUpstreamEventTime: func(eventTime, now time.Time) {
+			calls.Add(1)
+			gotEvent.Store(eventTime.Unix())
+			gotNow.Store(now.Unix())
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	t1 := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 3, 11, 30, 0, 0, time.UTC)
+	require.NoError(t, c.processBatch(t.Context(), []streaming.Event{
+		{Seq: 1, Identity: &comatproto.SyncSubscribeRepos_Identity{DID: "did:plc:aaa", Time: t1.Format(time.RFC3339Nano)}},
+		{Seq: 2, Account: &comatproto.SyncSubscribeRepos_Account{DID: "did:plc:bbb", Active: true, Time: t2.Format(time.RFC3339Nano)}},
+		// Resync event must not overwrite the normal upstream event time.
+		{Seq: 3, Resync: streaming.ResyncSyncEvent, Sync: &comatproto.SyncSubscribeRepos_Sync{
+			DID: "did:plc:ccc", Rev: "3mmoojp7vgo2g", Time: seenAt.Format(time.RFC3339Nano),
+		}},
+	}))
+	require.Equal(t, int32(1), calls.Load(), "must parse and report at most once per batch")
+	require.Equal(t, t2.Unix(), gotEvent.Load(), "must report the last normal event's upstream Time")
+	require.Equal(t, seenAt.Unix(), gotNow.Load())
+
+	// Malformed timestamp is ignored without calling the hook.
+	calls.Store(0)
+	require.NoError(t, c.processBatch(t.Context(), []streaming.Event{
+		{Seq: 4, Identity: &comatproto.SyncSubscribeRepos_Identity{DID: "did:plc:ddd", Time: "not-a-timestamp"}},
+	}))
+	require.Zero(t, calls.Load())
+}
+
 func TestMaybeTriggerCompactionReportsCoalescedTriggers(t *testing.T) {
 	t.Parallel()
 

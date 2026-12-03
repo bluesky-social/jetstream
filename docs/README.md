@@ -732,14 +732,19 @@ view. If you raise `JETSTREAM_SHUTDOWN_TIMEOUT`, configure the container or
 orchestrator stop grace to be at least that long so Jetstream is not hard-killed
 mid-shutdown.
 
-Normal steady-state relay freshness is exported as two gauges:
+Normal steady-state relay freshness and lag are exported as three gauges:
 
 - `jetstream_current_timestamp_seconds` — current Unix timestamp at scrape time.
 - `jetstream_livestream_last_seen_upstream_event_timestamp_seconds` — the last
   local time the steady-state live consumer observed a normal upstream
-  `subscribeRepos` event. Bootstrap, backfill, merge replay, failed-repo retry,
-  sync-triggered or synthetic data resyncs, and compaction work do not
-  update it.
+  `subscribeRepos` event (stall detection). Bootstrap, backfill, merge replay,
+  failed-repo retry, sync-triggered or synthetic data resyncs, and compaction
+  work do not update it.
+- `jetstream_livestream_upstream_event_timestamp_seconds` — the upstream
+  RFC3339 event `Time` carried by the last normal steady-state `subscribeRepos`
+  event, sampled once per batch and clamped to local wall-clock time. Subtract
+  from `time()` to measure actual ingestion lag behind the firehose (catches
+  both backlog lag and silent stalls).
 
 A typical alert is:
 

@@ -166,6 +166,12 @@ type Config struct {
 	// not trigger this hook.
 	OnUpstreamEventSeen func(time.Time)
 
+	// OnUpstreamEventTime is called at most once per batch with the parsed
+	// upstream RFC3339 Time carried by the last normal subscribeRepos event in
+	// that batch, alongside the local witness time. Like OnUpstreamEventSeen,
+	// only steady-state live ingest wires this; resyncs do not trigger it.
+	OnUpstreamEventTime func(eventTime, now time.Time)
+
 	// Catalog and Namespace are forwarded to the inner ingest.Writer. See
 	// internal/ingest.Config.Catalog for the contract. Optional.
 	Catalog   ingest.SegmentCatalog
