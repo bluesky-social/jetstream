@@ -139,8 +139,16 @@ func (w *World) commitAndPersistStaged(a account, rp *repo.Repo, b *pebble.Batch
 	commitCID := cbor.ComputeCID(cbor.CodecDagCBOR, commitData)
 
 	// Walk the tree to count records and capture key→cid for the
-	// MST index keyspace. This also forces the mst.Tree to populate
-	// so anything not already cached fails loudly.
+	// MST index keyspace. When MinimalCommitDiffs is enabled (large-repo
+	// benchmarks), mute diffStore read capture during this full-tree walk so
+	// unrelated MST nodes do not bloat 1-op #commit CAR diffs past WebSocket
+	// frame limits.
+	if w.cfg.MinimalCommitDiffs {
+		if ds, ok := rp.Store.(*diffStore); ok {
+			ds.muteReads = true
+			defer func() { ds.muteReads = false }()
+		}
+	}
 	count := 0
 	keyCID := make(map[string]cbor.CID)
 	if err := rp.Tree.Walk(func(key string, val cbor.CID) error {
@@ -150,7 +158,6 @@ func (w *World) commitAndPersistStaged(a account, rp *repo.Repo, b *pebble.Batch
 	}); err != nil {
 		return repoState{}, fmt.Errorf("world: walk tree: %w", err)
 	}
-
 	state := repoState{
 		Rev:         commit.Rev,
 		DataCID:     commit.Data,

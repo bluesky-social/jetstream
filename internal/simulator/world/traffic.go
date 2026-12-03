@@ -906,9 +906,10 @@ func (w *World) pickUntouchedRecord(rp *repo.Repo, touched map[string]struct{}) 
 // map alone omitted them, which surfaced as
 // `mst: loading node ...: block not found` inversion failures.
 type diffStore struct {
-	base   mst.BlockStore
-	writes map[cbor.CID][]byte
-	reads  map[cbor.CID][]byte
+	base      mst.BlockStore
+	writes    map[cbor.CID][]byte
+	reads     map[cbor.CID][]byte
+	muteReads bool
 }
 
 func (s *diffStore) GetBlock(cid cbor.CID) ([]byte, error) {
@@ -922,10 +923,12 @@ func (s *diffStore) GetBlock(cid cbor.CID) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.reads == nil {
-		s.reads = make(map[cbor.CID][]byte)
+	if !s.muteReads {
+		if s.reads == nil {
+			s.reads = make(map[cbor.CID][]byte)
+		}
+		s.reads[cid] = append([]byte(nil), data...)
 	}
-	s.reads[cid] = append([]byte(nil), data...)
 	return data, nil
 }
 
