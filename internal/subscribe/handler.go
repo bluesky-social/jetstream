@@ -723,6 +723,7 @@ func runSubscriberLoop(
 			return
 		}
 
+		var batchMetrics subscriberBatchMetrics
 		for _, e := range batch {
 			// Active timestamp resolution lands at a candidate block boundary.
 			// Find the exact row before applying client filters: a qualifying
@@ -736,11 +737,11 @@ func runSubscriberLoop(
 			}
 			f := loadFilter()
 			if e.Event.Kind.IsResyncReplacement() && !deps.V2 {
-				deps.Metrics.incEventsSkippedResync()
+				batchMetrics.eventsSkippedResync++
 				continue
 			}
 			if !f.Wants(e.Event) {
-				deps.Metrics.incEventsFiltered()
+				batchMetrics.eventsFiltered++
 				continue
 			}
 
@@ -757,11 +758,11 @@ func runSubscriberLoop(
 				body, eerr = e.Encoded()
 			}
 			if errors.Is(eerr, errSkipEvent) {
-				deps.Metrics.incEventsSkippedSync()
+				batchMetrics.eventsSkippedSync++
 				continue
 			}
 			if eerr != nil {
-				deps.Metrics.incEncodeErrors()
+				batchMetrics.encodeErrors++
 				if !encodeErrLogged {
 					encodeErrLogged = true
 					logger.Warn("encode error; further encode errors on this connection are counted only",
@@ -771,7 +772,7 @@ func runSubscriberLoop(
 			}
 
 			if max := f.MaxMessageSizeBytes(); max > 0 && uint32(len(body)) > max {
-				deps.Metrics.incEventsOversize()
+				batchMetrics.eventsOversize++
 				continue
 			}
 
@@ -790,7 +791,7 @@ func runSubscriberLoop(
 					payload, cerr = e.Compressed()
 				}
 				if cerr != nil {
-					deps.Metrics.incEncodeErrors()
+					batchMetrics.encodeErrors++
 					logger.Warn("compress error", "err", cerr, "kind", int(e.Event.Kind), "did", e.Event.DID)
 					continue
 				}
@@ -801,12 +802,16 @@ func runSubscriberLoop(
 			werr := conn.Write(writeCtx, msgType, payload)
 			wcancel()
 			if werr != nil {
+				deps.Metrics.addSubscriberBatch(scheme, batchMetrics)
 				writeFailed(werr)
 				return
 			}
 
-			deps.Metrics.incEventsSent(scheme, len(payload), len(body))
+			batchMetrics.eventsSent++
+			batchMetrics.payloadBytes += len(payload)
+			batchMetrics.encodedBytes += len(body)
 		}
+		deps.Metrics.addSubscriberBatch(scheme, batchMetrics)
 
 		cursor = next
 
