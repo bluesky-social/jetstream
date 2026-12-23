@@ -900,18 +900,23 @@ Rules:
    many bulk batches are frozen and uncommitted as the writer may upload at
    once. Uploads beyond that only queue, and every live batch frozen behind
    them waits for them to commit (§22.2).
-8. **Total cap.** If frozen-but-uncommitted raw bytes exceed
-   `JETSTREAM_HOT_PENDING_BYTES` (default 256MiB), every append blocks, live
-   included. This is the last-resort backstop. Live appenders blocking means the
-   firehose consumer stops reading and the relay buffers.
-9. **Unfolded cap.** If the events in `hot_batches` (committed but not folded)
-   exceed `JETSTREAM_HOT_MAX_UNFOLDED_EVENTS` (default 65,536, which is 16
-   blocks), every append blocks until folds catch up. This bounds PostgreSQL
-   growth when S3 is slow or down. The writer counts committed-but-unfolded
-   events as its commit watermark minus its fold watermark. At open, the fold
-   watermark is the first `hot_batches` row. The maintainer moves it forward by
-   calling the closed block's `Folded` after the fold commits (§10.7). The cap
-   must be at least one block, or appends would wait for every block's age cut.
+8. **Total cap.** Live appends may use up to
+   `JETSTREAM_HOT_PENDING_BYTES` (default 256MiB) of frozen-but-uncommitted raw
+   bytes. Bulk admission stops up to one maximum live overflow batch earlier
+   (small custom limits reserve half the cap), so bulk work cannot consume the
+   entire shared cap before a live event arrives. The
+   cap remains the last-resort backstop for live work.
+9. **Unfolded cap.** Live appends may use up to
+   `JETSTREAM_HOT_MAX_UNFOLDED_EVENTS` (default 65,536, which is 16 blocks) in
+   `hot_batches` (committed but not folded). Bulk admission again stops up to
+   one maximum live overflow batch earlier; the budget remains at least one
+   full block so bulk can make progress while live traffic is idle. This bounds PostgreSQL growth when S3
+   is slow or down without letting bulk work occupy every event slot. The writer
+   counts committed-but-unfolded events as its commit watermark minus its fold
+   watermark. At open, the fold watermark is the first `hot_batches` row. The
+   maintainer moves it forward by calling the closed block's `Folded` after the
+   fold commits (§10.7). The cap must be at least one block, or appends would
+   wait for every block's age cut.
 
 Every admission wait also ends with the append's context, a writer failure, or
 Close. Gauges `jetstream_hot_pending_bytes{class}`,

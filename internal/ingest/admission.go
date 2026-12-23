@@ -26,8 +26,8 @@ import (
 //     Commits are in seq order, so a live batch waits for every bulk batch
 //     frozen ahead of it: the byte pool alone let hundreds queue for the
 //     upload slots, and live latency grew to seconds (design §22.2).
-//  8. and 9. Every append waits while frozen-uncommitted bytes or
-//     committed-but-unfolded events are over their caps.
+//  8. and 9. Live appends may use the full frozen-uncommitted and unfolded
+//     caps. Bulk admission stops up to one maximum live overflow batch earlier.
 //
 // Waiters sleep on changed, which is closed and replaced whenever something
 // they wait on may have moved: a commit, a fold, a live append finishing, a
@@ -74,7 +74,7 @@ func (h *hotWriter) admitLocked(ctx context.Context, class Class, n int, at func
 		if class == ClassBulk {
 			chunk, raw = h.bulkChunkLocked(n, at)
 		}
-		if h.admissibleLocked(class, raw) {
+		if h.admissibleLocked(class, chunk, raw) {
 			if class == ClassBulk {
 				h.bulkPermits += raw
 				h.bulkCredit = raw
@@ -95,7 +95,7 @@ func (h *hotWriter) admitLocked(ctx context.Context, class Class, n int, at func
 	}
 }
 
-func (h *hotWriter) admissibleLocked(class Class, raw int64) bool {
+func (h *hotWriter) admissibleLocked(class Class, events int, raw int64) bool {
 	switch {
 	case h.pending[ClassLive]+h.pending[ClassBulk] > h.hot.PendingBytes:
 		return false
@@ -103,6 +103,8 @@ func (h *hotWriter) admissibleLocked(class Class, raw int64) bool {
 		return false
 	case class == ClassLive:
 		return true
+	case !h.bulkLeavesLiveReserveLocked(events, raw):
+		return false
 	case h.liveWaiting.Load() > 0:
 		return false
 	case h.bulkFrozen >= h.hot.UploadConcurrency:
@@ -112,6 +114,50 @@ func (h *hotWriter) admissibleLocked(class Class, raw int64) bool {
 		return false
 	}
 	return true
+}
+
+// bulkLeavesLiveReserveLocked keeps up to one maximum live overflow batch free
+// in both shared caps. Small custom limits reserve half the cap instead. Without
+// the reservation a bulk producer can reach either
+// cap before a live event arrives, leaving the relay reader blocked until a
+// commit or fold catches up.
+func (h *hotWriter) bulkLeavesLiveReserveLocked(events int, raw int64) bool {
+	pending := h.pending[ClassLive] + h.pending[ClassBulk]
+	if h.batch != nil {
+		pending += h.batch.raw
+	}
+	pendingBudget := liveReserveBudget(h.hot.PendingBytes, h.hot.OverflowMaxBytes)
+	if pending+raw > pendingBudget {
+		// One oversized chunk may run alone; once anything is pending, the
+		// reservation remains absolute.
+		if pending != 0 || raw <= pendingBudget {
+			return false
+		}
+	}
+
+	unfolded := h.nextSeq - h.foldedNext
+	// Bulk must retain enough capacity to fill the open block. Its events do
+	// not fold until that block closes, so a smaller budget would make progress
+	// depend on the block age cut when live traffic is idle.
+	eventBudget := uint64(max(
+		liveReserveBudget(h.hot.MaxUnfoldedEvents, int64(h.hot.OverflowMaxEvents)),
+		int64(h.cfg.MaxEventsPerBlock),
+	))
+	if unfolded+uint64(events) > eventBudget {
+		// As above, admit one oversized chunk only when it is alone.
+		if unfolded != 0 || uint64(events) <= eventBudget {
+			return false
+		}
+	}
+	return true
+}
+
+func liveReserveBudget(total, reserve int64) int64 {
+	if reserve <= 0 {
+		return total
+	}
+	// Keep small custom limits usable: reserve at most half of either cap.
+	return total - min(reserve, total/2)
 }
 
 // bulkChunkLocked sizes the next bulk chunk so that it fits the open bulk
