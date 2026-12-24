@@ -1768,12 +1768,12 @@ func (u *JetstreamSubscribeEvents_Message) UnmarshalCBORAt(data []byte, pos int)
 
 // JetstreamSubscribeEvents_Sync is a "sync" in the network.bsky.jetstream.subscribeEvents schema.
 //
-// An archived #sync event (broken commit chain; consumers should resync the repo), wrapping the upstream firehose event verbatim. Never emitted on the legacy v1 /subscribe wire.
+// An archived #sync event (broken commit chain; consumers should resync the repo), wrapping the upstream firehose event or a Jetstream-synthesized resync marker. Never emitted on the legacy v1 /subscribe wire.
 type JetstreamSubscribeEvents_Sync struct {
 	LexiconTypeID string                             `json:"$type,omitempty"`
 	DID           string                             `json:"did"`
 	Seq           int64                              `json:"seq"`
-	Sync          comatproto.SyncSubscribeRepos_Sync `json:"sync"`                 // The upstream event; its seq and time are the upstream relay's, not Jetstream's.
+	Sync          comatproto.SyncSubscribeRepos_Sync `json:"sync"`                 // The upstream event; its seq and time are the upstream relay's, not Jetstream's. For Jetstream-syn...
 	Time          string                             `json:"time"`                 // The time Jetstream witnessed this event, microsecond precision. Timestamp imports apply only to r...
 	WitnessedAt   gt.Option[string]                  `json:"witnessedAt,omitzero"` // When this Jetstream instance witnessed the event, microsecond precision. Never altered by timesta...
 

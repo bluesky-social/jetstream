@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/api/comatproto"
@@ -62,6 +63,24 @@ func TestDecodeSegmentSync(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, KindSync, ev.Kind)
 	require.Equal(t, "rev1", ev.Sync.Rev)
+	require.Equal(t, "t", ev.Sync.Time)
+}
+
+func TestDecodeSegmentSync_BlankTimeFallsBackToWitnessedAt(t *testing.T) {
+	t.Parallel()
+	const witnessed = int64(1_700_000_000_123_456)
+	sync := comatproto.SyncSubscribeRepos_Sync{
+		DID: "did:plc:a", Rev: "rev1",
+	}
+	payload, err := sync.MarshalCBOR()
+	require.NoError(t, err)
+
+	ev, err := decodeSegmentEvent(&segment.Event{
+		Seq: 12, WitnessedAt: witnessed, Kind: segment.KindSync, DID: "did:plc:a", Payload: payload,
+	})
+	require.NoError(t, err)
+	require.Equal(t, KindSync, ev.Kind)
+	require.Equal(t, time.UnixMicro(witnessed).UTC().Format("2006-01-02T15:04:05.000000Z"), ev.Sync.Time)
 }
 
 func TestDecodeSegmentCreateResyncIsCommit(t *testing.T) {
