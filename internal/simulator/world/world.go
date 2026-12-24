@@ -61,7 +61,13 @@ func New(_ context.Context, cfg Config) (*World, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("world: mkdir %s: %w", cfg.DataDir, err)
 	}
-	db, err := pebble.Open(cfg.DataDir, &pebble.Options{})
+	opts := &pebble.Options{}
+	if cfg.CacheBytes > 0 {
+		cache := pebble.NewCache(cfg.CacheBytes)
+		opts.Cache = cache
+		defer cache.Unref()
+	}
+	db, err := pebble.Open(cfg.DataDir, opts)
 	if err != nil {
 		return nil, fmt.Errorf("world: open pebble at %s: %w", cfg.DataDir, err)
 	}

@@ -94,3 +94,40 @@ func bootstrapRecordRand(seed uint64, accountIdx int) *rand.Rand {
 	// change the random content generated for later accounts.
 	return rand.New(rand.NewPCG(seed^0xb007, uint64(accountIdx)^0x1a17))
 }
+
+// SeedAccountRecords builds a deterministic repo of count records for account
+// idx in a single in-memory MST build and pebble commit without emitting
+// firehose frames. Rkeys are deterministic ("seed000000".."seed<count-1>") so
+// callers can issue targeted post-divergence deletes/updates against them.
+func (w *World) SeedAccountRecords(ctx context.Context, idx, count int) error {
+	w.mutationMu.Lock()
+	defer w.mutationMu.Unlock()
+
+	if idx < 0 || idx >= w.cfg.Accounts {
+		return fmt.Errorf("simulator: seed account index %d out of range", idx)
+	}
+	if count < 0 {
+		return fmt.Errorf("simulator: negative record count %d", count)
+	}
+	a, err := w.loadAccount(idx)
+	if err != nil {
+		return err
+	}
+	rp, err := newEmptyRepo(a)
+	if err != nil {
+		return err
+	}
+	r := bootstrapRecordRand(w.cfg.Seed^0x5eed, idx)
+	for i := range count {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rkey := fmt.Sprintf("seed%06d", i)
+		rec := generateRecord(r, "app.bsky.feed.post", string(a.DID))
+		if err := rp.Create("app.bsky.feed.post", rkey, rec); err != nil {
+			return fmt.Errorf("simulator: seed create %s on %d: %w", rkey, idx, err)
+		}
+	}
+	_, err = w.commitAndPersist(a, rp)
+	return err
+}

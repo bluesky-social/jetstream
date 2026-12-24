@@ -97,7 +97,7 @@ func newApp() *cli.Command {
 			return nil
 		},
 		Commands: []*cli.Command{
-			writeCommand(), footersCommand(), calibrateCommand(), bootstrapCommand(), retryScanCommand(), compactionCommand(),
+			writeCommand(), footersCommand(), calibrateCommand(), bootstrapCommand(), retryScanCommand(), compactionCommand(), resyncCommand(),
 		},
 	}
 }

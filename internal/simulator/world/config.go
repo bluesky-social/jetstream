@@ -29,6 +29,13 @@ type Config struct {
 	RateMultiplier    float64
 	FirehoseHistory   int
 	TrafficMix        TrafficMix
+	// CacheBytes overrides pebble's default 8 MiB block cache when > 0.
+	CacheBytes int64
+	// MinimalCommitDiffs mutes diffStore read capture during the post-commit
+	// full-tree MST index walk so 1-op commits on very large repos (tens of
+	// thousands of records) do not exceed WebSocket frame limits. False by
+	// default so small-repo oracle diffs retain every unchanged sibling node.
+	MinimalCommitDiffs bool
 }
 
 // TrafficMix is the weighted event-kind distribution the live traffic
