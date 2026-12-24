@@ -159,7 +159,7 @@
     },
     "sync": {
       "type": "object",
-      "description": "An archived #sync event (broken commit chain; consumers should resync the repo), wrapping the upstream firehose event verbatim. Never emitted on the legacy v1 /subscribe wire.",
+      "description": "An archived #sync event (broken commit chain; consumers should resync the repo), wrapping the upstream firehose event or a Jetstream-synthesized resync marker. Never emitted on the legacy v1 /subscribe wire.",
       "required": ["seq", "did", "time", "sync"],
       "properties": {
         "seq": { "type": "integer" },
@@ -177,7 +177,7 @@
         "sync": {
           "type": "ref",
           "ref": "com.atproto.sync.subscribeRepos#sync",
-          "description": "The upstream event; its seq and time are the upstream relay's, not Jetstream's."
+          "description": "The upstream event; its seq and time are the upstream relay's, not Jetstream's. For Jetstream-synthesized resyncs (async chain-break repair or backfill retry), seq is 0, blocks is empty, and time is Jetstream's witnessed time."
         }
       }
     },

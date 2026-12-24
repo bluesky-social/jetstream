@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/api/comatproto"
@@ -323,6 +324,9 @@ func decodeSync(ev *segment.Event) (*Sync, error) {
 	var sync comatproto.SyncSubscribeRepos_Sync
 	if err := sync.UnmarshalCBOR(ev.Payload); err != nil {
 		return nil, fmt.Errorf("jetstream: decode sync (did=%s seq=%d): %w", ev.DID, ev.Seq, err)
+	}
+	if sync.Time == "" {
+		sync.Time = time.UnixMicro(ev.WitnessedAt).UTC().Format("2006-01-02T15:04:05.000000Z")
 	}
 	return &Sync{
 		DID:  sync.DID,
