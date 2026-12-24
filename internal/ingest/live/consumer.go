@@ -268,13 +268,10 @@ func (c *Consumer) settleSyncState(evt streaming.Event) {
 // the same DID can be yielded — and archived — BEFORE the resync's
 // KindSync row. Archiving the KindSync row then would give the DID
 // tombstone a seq ABOVE the newer commit's rows and compaction would
-// permanently erase them. When the persisted/staged chain rev is
-// already past the resync's rev, the resync is stale-ordered (or
-// pipelined verification has simply run ahead — indistinguishable);
-// drop the whole event. Cost of a false positive is bounded staleness
-// (this resync's tombstone coverage waits for the next divergence);
-// cost of archiving a stale-ordered one is permanent data destruction.
-// The root fix is ordered delivery in atmos (compaction spec §12).
+// permanently erase them. Only applied (promoted or durable) revisions
+// count: the verifier may already have pipelined a newer commit in
+// pendingChain that has not yet been appended, and that commit still
+// needs this repair's replacement rows.
 func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streaming.Event, segEvts []segment.Event) (bool, error) {
 	if evt.Resync != streaming.ResyncAsync || c.cfg.SyncStateStore == nil {
 		return false, nil
@@ -282,37 +279,28 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
 	if len(segEvts) == 0 || segEvts[0].Kind != segment.KindSync {
 		return false, nil
 	}
-	state, err := c.cfg.SyncStateStore.LoadChain(ctx, atmos.DID(segEvts[0].DID))
-	if err != nil {
-		return false, fmt.Errorf("livestream: async resync ordering guard: %w", err)
-	}
-	if state == nil || state.Rev <= segEvts[0].Rev {
-		return false, nil
-	}
-	c.cfg.Metrics.incStaleResyncsDropped()
-	c.logger.WarnContext(ctx, "dropped stale-ordered async resync",
-		"did", segEvts[0].DID,
-		"resync_rev", segEvts[0].Rev,
-		"chain_rev", state.Rev,
-	)
-	return true, nil
+	return c.dropStaleOrderedAsyncResyncRev(ctx, segEvts[0].DID, segEvts[0].Rev)
 }
 
 func (c *Consumer) dropStaleOrderedAsyncResyncHeader(ctx context.Context, evt streaming.Event) (bool, error) {
 	if evt.Resync != streaming.ResyncAsync || c.cfg.SyncStateStore == nil || evt.Sync == nil {
 		return false, nil
 	}
-	state, err := c.cfg.SyncStateStore.LoadChain(ctx, atmos.DID(evt.Sync.DID))
+	return c.dropStaleOrderedAsyncResyncRev(ctx, evt.Sync.DID, evt.Sync.Rev)
+}
+
+func (c *Consumer) dropStaleOrderedAsyncResyncRev(ctx context.Context, did, rev string) (bool, error) {
+	state, err := c.cfg.SyncStateStore.LoadAppliedChain(ctx, atmos.DID(did))
 	if err != nil {
 		return false, fmt.Errorf("livestream: async resync ordering guard: %w", err)
 	}
-	if state == nil || state.Rev <= evt.Sync.Rev {
+	if state == nil || state.Rev <= rev {
 		return false, nil
 	}
 	c.cfg.Metrics.incStaleResyncsDropped()
 	c.logger.WarnContext(ctx, "dropped stale-ordered async resync",
-		"did", evt.Sync.DID,
-		"resync_rev", evt.Sync.Rev,
+		"did", did,
+		"resync_rev", rev,
 		"chain_rev", state.Rev,
 	)
 	return true, nil

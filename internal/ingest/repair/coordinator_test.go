@@ -617,3 +617,125 @@ func TestCoordinator_LiveResyncDuringQueuedFailedRetryTriggersFollowUp(t *testin
 	require.Equal(t, 1.0, testutil.ToFloat64(metrics.JobsCompleted.WithLabelValues("aborted")))
 	require.Equal(t, 1.0, testutil.ToFloat64(metrics.JobsCompleted.WithLabelValues("succeeded")))
 }
+
+type gatingFirstStageStore struct {
+	repair.StageStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *gatingFirstStageStore) Create(ctx context.Context, key string) (repair.StageSink, error) {
+	sink, err := s.StageStore.Create(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	gated := false
+	s.once.Do(func() {
+		gated = true
+		close(s.started)
+	})
+	if !gated {
+		return sink, nil
+	}
+	return &gatingStageSink{StageSink: sink, release: s.release}, nil
+}
+
+type gatingStageSink struct {
+	repair.StageSink
+	release chan struct{}
+}
+
+func (s *gatingStageSink) Commit(ctx context.Context) error {
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.StageSink.Commit(ctx)
+}
+
+// Regression test for roast finding R-1b637d: a newer live resync arriving
+// while the worker is already staging an older PhaseQueued event must not be
+// discarded once the older snapshot finishes publishing.
+func TestCoordinator_NewerLiveResyncWhileStagingOlderTriggersFollowUp(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := memstore.New()
+	stage := &gatingFirstStageStore{
+		StageStore: repair.NewMemStageStore(),
+		started:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	segFS := vfs.NewMem()
+
+	did := atmos.DID("did:plc:stagerace000000000000000")
+	revOld := "3l3qo2vutsw2b"
+	revNew := "3l3qo2vutsw2c"
+	revAfterNew := "3l3qo2vutsw2d"
+
+	rep, _, w, metrics, rec := openLocalRepairStack(t, store, stage, segFS, "/segments", 4, nil, nil)
+	defer func() { _ = w.Close() }()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- rep.Run(runCtx) }()
+
+	// Enqueue the older resync and wait until the worker has popped it and is
+	// mid-staging (while gate.job.Phase is still PhaseQueued).
+	require.NoError(t, rep.EnqueueLiveResync(streaming.Event{
+		Seq:    100,
+		Resync: streaming.ResyncSyncEvent,
+		Sync: &comatproto.SyncSubscribeRepos_Sync{
+			DID:  string(did),
+			Rev:  revOld,
+			Time: "2026-11-25T00:00:00Z",
+		},
+	}, time.Now().UnixMicro()))
+	<-stage.started
+
+	// Superseding resync arrives while the older event is still being staged.
+	require.NoError(t, rep.EnqueueLiveResync(streaming.Event{
+		Seq:    105,
+		Resync: streaming.ResyncSyncEvent,
+		Sync: &comatproto.SyncSubscribeRepos_Sync{
+			DID:  string(did),
+			Rev:  revNew,
+			Time: "2026-11-25T00:00:01Z",
+		},
+	}, time.Now().UnixMicro()))
+
+	// A live commit newer than the superseding resync arrives into the inbox
+	// while the gate is active. It must drain AFTER revNew's KindSync, never
+	// before (R-16c1f2).
+	handled, err := rep.InterceptLiveGroup(106, []segment.Event{{
+		UpstreamRelayCursor: 106,
+		Kind:                segment.KindCreate,
+		DID:                 string(did),
+		Collection:          "app.bsky.feed.post",
+		Rkey:                "after-followup",
+		Rev:                 revAfterNew,
+		Payload:             []byte{0xa0},
+	}})
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	close(stage.release)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(metrics.JobsCompleted.WithLabelValues("succeeded")) >= 2 && rep.ActiveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "follow-up repair for superseding resync must complete")
+
+	cancel()
+	require.ErrorIs(t, <-runDone, context.Canceled)
+
+	evts := rec.snapshot()
+	require.Len(t, evts, 3)
+	require.Equal(t, segment.KindSync, evts[0].Kind)
+	require.Equal(t, revOld, evts[0].Rev)
+	require.Equal(t, segment.KindSync, evts[1].Kind)
+	require.Equal(t, revNew, evts[1].Rev)
+	require.Equal(t, segment.KindCreate, evts[2].Kind)
+	require.Equal(t, revAfterNew, evts[2].Rev)
+	require.Equal(t, "after-followup", evts[2].Rkey)
+}

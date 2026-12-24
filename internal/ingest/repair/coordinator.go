@@ -662,9 +662,15 @@ func (c *Coordinator) EnqueueLiveResync(evt streaming.Event, witnessedAt int64) 
 				}
 				break
 			}
-			// Still queued (not staged yet): supersede with newer event.
+			// Still queued (or already mid-staging before PhasePublishing):
+			// supersede workData AND record FollowUpRev so if the worker is
+			// already staging the older event, drainAndClose re-runs for this
+			// newer rev instead of discarding it.
 			if evt.Sync.Rev >= gate.job.TargetRev {
 				gate.job.TargetRev = evt.Sync.Rev
+				if evt.Sync.Rev > gate.job.FollowUpRev {
+					gate.job.FollowUpRev = evt.Sync.Rev
+				}
 				if evt.Seq > gate.job.UpstreamSeq {
 					gate.job.UpstreamSeq = evt.Seq
 				}
@@ -690,6 +696,12 @@ func (c *Coordinator) EnqueueLiveResync(evt streaming.Event, witnessedAt int64) 
 			if gate.job.SnapshotRev == "" || evt.Sync.Rev > gate.job.SnapshotRev {
 				if evt.Sync.Rev > gate.job.FollowUpRev {
 					gate.job.FollowUpRev = evt.Sync.Rev
+					c.workData[did] = &queuedWork{
+						did:         did,
+						gen:         gate.job.Generation,
+						liveEvt:     &evtCopy,
+						witnessedAt: witnessedAt,
+					}
 					jobBytes, err := encodeJob(&gate.job)
 					if err != nil {
 						c.mu.Unlock()
@@ -1281,6 +1293,17 @@ func (c *Coordinator) drainAndClose(ctx context.Context, job JobRecord, outcome 
 	bulkCtx := ingest.WithClass(ctx, ingest.ClassBulk)
 
 	for {
+		// If a strictly newer follow-up repair is already queued, hand the gate
+		// and its undrained inbox straight to the next generation BEFORE
+		// draining any buffered commits. Otherwise commits newer than
+		// FollowUpRev would append before the follow-up's KindSync tombstone
+		// and be erased by compaction.
+		if handedOff, err := c.tryHandoffFollowUp(ctx, w, job, outcome); err != nil {
+			return err
+		} else if handedOff {
+			return nil
+		}
+
 		// Make sure every inbox group staged up to now (plus PhaseDraining) is
 		// durable in Store before scanning.
 		if err := w.DrainDurability(ctx); err != nil {
@@ -1302,6 +1325,12 @@ func (c *Coordinator) drainAndClose(ctx context.Context, job JobRecord, outcome 
 		}
 
 		for _, g := range groups {
+			if handedOff, err := c.tryHandoffFollowUp(ctx, w, job, outcome); err != nil {
+				return err
+			} else if handedOff {
+				return nil
+			}
+
 			skip := false
 			if !isControlGroup(g.Events) && job.SnapshotRev != "" && g.Rev != "" && g.Rev <= job.SnapshotRev {
 				skip = true
@@ -1383,13 +1412,22 @@ func (c *Coordinator) drainAndClose(ctx context.Context, job JobRecord, outcome 
 			}
 		}
 
-		// Atomic handoff check: if no new inbox entries arrived while we were
-		// draining, close the job and reopen the per-DID gate under c.mu.
+		// Atomic handoff check: if a follow-up arrived, hand the gate and any
+		// undrained inbox to the next generation in place; if new inbox entries
+		// arrived, loop to drain them; otherwise close the job and reopen the
+		// per-DID gate under c.mu.
 		c.mu.Lock()
 		gate, ok := c.gated[job.DID]
 		if !ok || gate.job.Generation != job.Generation {
 			c.mu.Unlock()
 			return nil
+		}
+		if handedOff, stageKey, herr := c.handoffFollowUpLocked(gate, job); herr != nil {
+			c.mu.Unlock()
+			return herr
+		} else if handedOff {
+			c.mu.Unlock()
+			return c.finishFollowUpHandoff(ctx, w, job.DID, stageKey, outcome)
 		}
 		if gate.nextInboxPos-1 > job.DrainedPos {
 			c.mu.Unlock()
@@ -1405,7 +1443,7 @@ func (c *Coordinator) drainAndClose(ctx context.Context, job JobRecord, outcome 
 			delOp(jobKey(job.DID)),
 			delRangeOp(inboxDIDPrefix(job.DID), inboxDIDRangeEnd(job.DID)),
 		)
-		followUpRev := gate.job.FollowUpRev
+		delete(c.workData, job.DID)
 		stageKey := job.StageKey
 		delete(c.gated, job.DID)
 		c.stageOps(ops...)
@@ -1424,50 +1462,116 @@ func (c *Coordinator) drainAndClose(ctx context.Context, job JobRecord, outcome 
 			}
 		}
 		c.cfg.Metrics.incCompleted(outcome)
-
-		// If a strictly newer resync arrived while we were gated (or while a
-		// failed-repo retry ran and aborted/published an older rev), kick off
-		// a follow-up repair job when FetchRepo is configured.
-		if followUpRev != "" && (job.SnapshotRev == "" || followUpRev > job.SnapshotRev) && c.cfg.FetchRepo != nil {
-			c.enqueueFollowUp(job.DID, followUpRev)
-		}
 		return nil
 	}
 }
 
-func (c *Coordinator) enqueueFollowUp(did atmos.DID, targetRev string) {
+func (c *Coordinator) tryHandoffFollowUp(ctx context.Context, w *ingest.Writer, job JobRecord, outcome string) (bool, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.gated[did]; exists {
-		return
+	gate, ok := c.gated[job.DID]
+	if !ok || gate.job.Generation != job.Generation {
+		c.mu.Unlock()
+		return false, nil
 	}
+	handedOff, stageKey, err := c.handoffFollowUpLocked(gate, job)
+	c.mu.Unlock()
+	if err != nil || !handedOff {
+		return handedOff, err
+	}
+	return true, c.finishFollowUpHandoff(ctx, w, job.DID, stageKey, outcome)
+}
+
+// handoffFollowUpLocked transitions gate in place to a new PhaseQueued job when
+// a strictly newer FollowUpRev is pending and either its captured live event or
+// FetchRepo can fulfill it. Keeping the gate active and inbox intact ensures
+// buffered commits newer than FollowUpRev drain AFTER the follow-up's KindSync.
+func (c *Coordinator) handoffFollowUpLocked(gate *gateEntry, job JobRecord) (handedOff bool, oldStageKey string, err error) {
+	targetRev := gate.job.FollowUpRev
+	if targetRev == "" || (job.SnapshotRev != "" && targetRev <= job.SnapshotRev) {
+		return false, "", nil
+	}
+
+	did := job.DID
+	work := c.workData[did]
+	useWork := work != nil && work.liveEvt != nil && work.liveEvt.Sync != nil && work.liveEvt.Sync.Rev >= targetRev
+	if !useWork && c.cfg.FetchRepo == nil {
+		return false, "", nil
+	}
+
 	gen := c.gens[did] + 1
 	c.gens[did] = gen
-	job := JobRecord{
-		Version:    jobRecordVersion,
-		DID:        did,
-		JobID:      newJobID(),
-		Generation: gen,
-		Source:     SourceSyncEvent,
-		Phase:      PhaseQueued,
-		TargetRev:  targetRev,
-		CreatedAt:  c.cfg.Now().UTC(),
+	var initSnapChain []byte
+	if c.cfg.SyncStateStore != nil {
+		if buf, ok := c.cfg.SyncStateStore.PeekPendingChain(did, targetRev); ok {
+			initSnapChain = buf
+		}
 	}
-	jb, err := encodeJob(&job)
+	nextJob := JobRecord{
+		Version:       jobRecordVersion,
+		DID:           did,
+		JobID:         newJobID(),
+		Generation:    gen,
+		Source:        SourceSyncEvent,
+		Phase:         PhaseQueued,
+		TargetRev:     targetRev,
+		SnapshotChain: initSnapChain,
+		DrainedPos:    gate.job.DrainedPos,
+		CreatedAt:     c.cfg.Now().UTC(),
+	}
+	if useWork {
+		nextJob.UpstreamSeq = work.liveEvt.Seq
+		if work.liveEvt.Resync == streaming.ResyncAsync {
+			nextJob.Source = SourceAsyncResync
+		}
+	}
+	jb, err := encodeJob(&nextJob)
 	if err != nil {
-		return
+		return false, "", err
 	}
-	c.gated[did] = &gateEntry{
-		job:          job,
-		nextInboxPos: 1,
+
+	var ops []metastore.Op
+	if job.SnapshotRev != "" && job.SnapshotRev > c.cutoffs[did] {
+		c.cutoffs[did] = job.SnapshotRev
+		ops = append(ops, setOp(cutoffKey(did), []byte(job.SnapshotRev)))
 	}
-	c.stageOps(
+	ops = append(ops,
 		setOp(genKey(did), encodeGen(gen)),
 		setOp(jobKey(did), jb),
 	)
+
+	gate.job = nextJob
+	if nextJob.UpstreamSeq > gate.lastInboxSeq {
+		gate.lastInboxSeq = nextJob.UpstreamSeq
+	}
+	if useWork {
+		c.workData[did] = &queuedWork{
+			did:         did,
+			gen:         gen,
+			liveEvt:     work.liveEvt,
+			witnessedAt: work.witnessedAt,
+		}
+	} else {
+		delete(c.workData, did)
+	}
+	c.stageOps(ops...)
 	c.enqueueLocked(did)
-	c.cfg.Metrics.setActiveGated(len(c.gated))
-	c.cfg.Metrics.incEnqueued(SourceSyncEvent)
+	c.cfg.Metrics.incEnqueued(nextJob.Source)
+	return true, job.StageKey, nil
+}
+
+func (c *Coordinator) finishFollowUpHandoff(ctx context.Context, w *ingest.Writer, did atmos.DID, oldStageKey, outcome string) error {
+	// Persist the new PhaseQueued job BEFORE removing the previous stage so a
+	// crash before durability commits still finds oldStageKey on restart.
+	if err := w.DrainDurability(ctx); err != nil {
+		return fmt.Errorf("repair: commit follow-up handoff %s: %w", did, err)
+	}
+	if oldStageKey != "" {
+		if derr := c.stage.Delete(context.Background(), oldStageKey); derr != nil {
+			c.logger.WarnContext(ctx, "delete completed repair stage", "did", string(did), "stage_key", oldStageKey, "err", derr)
+		}
+	}
+	c.cfg.Metrics.incCompleted(outcome)
+	return nil
 }
 
 // stageLiveResync streams an atmos resync event directly into a checksummed

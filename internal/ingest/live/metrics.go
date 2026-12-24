@@ -136,9 +136,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		StaleResyncsDropped: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name: "stale_resyncs_dropped_total",
-			Help: "Number of async resync events dropped because the verifier chain rev had " +
-				"already advanced past the resync's rev (delivery-order guard; the affected " +
-				"DID's tombstone coverage waits for its next divergence).",
+			Help: "Number of async resync events dropped because a newer revision was already " +
+				"applied for the DID (delivery-order guard; the affected DID's tombstone " +
+				"coverage waits for its next divergence).",
 		}),
 		UpstreamCursor: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
