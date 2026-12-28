@@ -14,6 +14,7 @@ package live
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/bluesky-social/jetstream/internal/datamodel"
 	"github.com/bluesky-social/jetstream/internal/ingest"
@@ -362,7 +363,17 @@ func convertSync(evt streaming.Event, witnessedAt int64) ([]segment.Event, error
 	if err := validateRev(evt.Sync.DID, evt.Sync.Rev); err != nil {
 		return nil, err
 	}
-	payload, err := evt.Sync.MarshalCBOR()
+	// atmos synthesizes a Sync envelope for async chain-break resyncs with
+	// only DID and Rev populated, leaving Time empty. com.atproto.sync.subscribeRepos#sync
+	// requires time as a valid datetime, so fall back to witnessedAt without
+	// mutating the caller's struct.
+	syncEvt := evt.Sync
+	if syncEvt.Time == "" {
+		copied := *syncEvt
+		copied.Time = time.UnixMicro(witnessedAt).UTC().Format("2006-01-02T15:04:05.000000Z")
+		syncEvt = &copied
+	}
+	payload, err := syncEvt.MarshalCBOR()
 	if err != nil {
 		return nil, fmt.Errorf("livestream: marshal sync: %w", err)
 	}

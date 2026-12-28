@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/segment"
@@ -209,6 +210,7 @@ func TestConvertEvent_Sync(t *testing.T) {
 	require.NoError(t, roundTrip.UnmarshalCBOR(got[0].Payload))
 	require.Equal(t, sync.DID, roundTrip.DID)
 	require.Equal(t, sync.Rev, roundTrip.Rev)
+	require.Equal(t, sync.Time, roundTrip.Time)
 	require.Equal(t, sync.Blocks, roundTrip.Blocks)
 }
 
@@ -231,11 +233,13 @@ func TestConvertEvent_AsyncResyncEmptyRepoEmitsSyncTombstone(t *testing.T) {
 	require.Equal(t, "did:plc:emptyasyncresync", got[0].DID)
 	require.Equal(t, "3l3qo2vutsw2c", got[0].Rev)
 	require.Equal(t, int64(0), got[0].UpstreamRelayCursor, "async resync events are synthetic and have no relay seq")
+	require.Empty(t, sync.Time, "ConvertEvent must not mutate caller's Sync struct")
 
 	var roundTrip comatproto.SyncSubscribeRepos_Sync
 	require.NoError(t, roundTrip.UnmarshalCBOR(got[0].Payload))
 	require.Equal(t, sync.DID, roundTrip.DID)
 	require.Equal(t, sync.Rev, roundTrip.Rev)
+	require.Equal(t, time.UnixMicro(testWitnessedAt).UTC().Format("2006-01-02T15:04:05.000000Z"), roundTrip.Time)
 }
 
 func TestConvertEvent_ResyncWithoutSyncEnvelopeErrors(t *testing.T) {

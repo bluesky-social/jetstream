@@ -513,12 +513,39 @@ func TestEncodeV2_SyncEmitsArchivedEvent(t *testing.T) {
 	require.True(t, ok, "sync not a map")
 	require.Equal(t, "did:plc:test", syncJSON["did"])
 	require.Equal(t, "rev-sync", syncJSON["rev"])
+	require.Equal(t, "2026-05-25T00:00:00Z", syncJSON["time"])
 	blocks, ok := syncJSON["blocks"].(map[string]any)
 	require.True(t, ok, "blocks must be the $bytes object")
 	require.Equal(t, base64.RawStdEncoding.EncodeToString(sync.Blocks), blocks["$bytes"])
 
 	msg := decodeV2Union(t, body)
 	require.Equal(t, sync.Blocks, msg.JetstreamSubscribeEvents_Sync.Val().Sync.Blocks)
+}
+
+func TestEncodeV2_SyncBlankTimeFallsBackToWitnessedAt(t *testing.T) {
+	t.Parallel()
+	const witnessed = int64(1_700_000_000_123_456)
+	sync := &comatproto.SyncSubscribeRepos_Sync{
+		DID: "did:plc:test",
+		Rev: "rev-sync",
+	}
+	payload, err := sync.MarshalCBOR()
+	require.NoError(t, err)
+
+	body, err := EncodeV2(&segment.Event{
+		Seq:         78,
+		WitnessedAt: witnessed,
+		Kind:        segment.KindSync,
+		DID:         "did:plc:test",
+		Rev:         "rev-sync",
+		Payload:     payload,
+	})
+	require.NoError(t, err)
+
+	got := unwrapV2Frame(t, body)
+	syncJSON, ok := got["sync"].(map[string]any)
+	require.True(t, ok, "sync not a map")
+	require.Equal(t, wireTime(witnessed), syncJSON["time"])
 }
 
 func TestEncodeV2Error_FrameShape(t *testing.T) {

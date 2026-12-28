@@ -104,6 +104,12 @@ func EncodeV2(evt *segment.Event) ([]byte, error) {
 		if err := sync.UnmarshalCBOR(evt.Payload); err != nil {
 			return nil, fmt.Errorf("subscribe: decode sync: %w", err)
 		}
+		// Historical segments archived before convertSync backfilled
+		// synthetic async-resync envelopes can carry an empty sync.Time;
+		// com.atproto.sync.subscribeRepos#sync requires a valid datetime.
+		if sync.Time == "" {
+			sync.Time = wireTime(evt.WitnessedAt)
+		}
 		msg.JetstreamSubscribeEvents_Sync = gt.SomeRef(jetstream.JetstreamSubscribeEvents_Sync{
 			Seq:         int64(evt.Seq),
 			DID:         evt.DID,
