@@ -250,39 +250,40 @@ func (m *Metrics) incCleanDisconnects() {
 	}
 }
 
-// incEventsSent records one delivered frame: the frame count, the payload
-// bytes actually handed to the websocket write (post-zstd for scheme=zstd),
-// and the pre-compression JSON size, all under the connection's scheme label.
-func (m *Metrics) incEventsSent(scheme string, payloadBytes, encodedBytes int) {
-	if m != nil {
-		m.EventsSent.WithLabelValues(scheme).Inc()
-		m.BytesSent.WithLabelValues(scheme).Add(float64(payloadBytes))
-		m.BytesEncoded.WithLabelValues(scheme).Add(float64(encodedBytes))
-	}
+type subscriberBatchMetrics struct {
+	eventsSent          int
+	payloadBytes        int
+	encodedBytes        int
+	eventsSkippedSync   int
+	eventsSkippedResync int
+	encodeErrors        int
+	eventsFiltered      int
+	eventsOversize      int
 }
-func (m *Metrics) incEventsSkippedSync() {
-	if m != nil {
-		m.EventsSkippedSync.Inc()
+
+func (m *Metrics) addSubscriberBatch(scheme string, b subscriberBatchMetrics) {
+	if m == nil {
+		return
 	}
-}
-func (m *Metrics) incEventsSkippedResync() {
-	if m != nil {
-		m.EventsSkippedResync.Inc()
+	if b.eventsSent > 0 {
+		m.EventsSent.WithLabelValues(scheme).Add(float64(b.eventsSent))
+		m.BytesSent.WithLabelValues(scheme).Add(float64(b.payloadBytes))
+		m.BytesEncoded.WithLabelValues(scheme).Add(float64(b.encodedBytes))
 	}
-}
-func (m *Metrics) incEncodeErrors() {
-	if m != nil {
-		m.EncodeErrors.Inc()
+	if b.eventsSkippedSync > 0 {
+		m.EventsSkippedSync.Add(float64(b.eventsSkippedSync))
 	}
-}
-func (m *Metrics) incEventsFiltered() {
-	if m != nil {
-		m.EventsFiltered.Inc()
+	if b.eventsSkippedResync > 0 {
+		m.EventsSkippedResync.Add(float64(b.eventsSkippedResync))
 	}
-}
-func (m *Metrics) incEventsOversize() {
-	if m != nil {
-		m.EventsOversize.Inc()
+	if b.encodeErrors > 0 {
+		m.EncodeErrors.Add(float64(b.encodeErrors))
+	}
+	if b.eventsFiltered > 0 {
+		m.EventsFiltered.Add(float64(b.eventsFiltered))
+	}
+	if b.eventsOversize > 0 {
+		m.EventsOversize.Add(float64(b.eventsOversize))
 	}
 }
 func (m *Metrics) incOptionsUpdates() {

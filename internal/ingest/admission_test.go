@@ -441,6 +441,100 @@ func unfoldedCapWithSink(t *testing.T) {
 	})
 }
 
+func TestHot_BulkLeavesPendingReserveForLive(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := newHotEnv(t)
+		gate := make(chan struct{})
+		w := env.open(Config{MaxEventsPerBlock: 64, Hot: &HotConfig{
+			Uploader:           &gatedUploader{up: env.up, gate: gate},
+			UploadConcurrency:  8,
+			BatchMaxAge:        time.Millisecond,
+			BlockMaxAge:        time.Hour,
+			BulkChunkMaxEvents: 2,
+			BulkPendingBytes:   1 << 30,
+			PendingBytes:       8 * sizedRaw,
+			OverflowMaxBytes:   2 * sizedRaw,
+			MaxUnfoldedEvents:  1 << 20,
+		}})
+		rng := rand.New(rand.NewPCG(13, 13))
+		bulkDone := make(chan error, 1)
+		go func() { bulkDone <- w.AppendBatch(WithClass(t.Context(), ClassBulk), sizedEvents(rng, 20)) }()
+		synctest.Wait()
+		require.Equal(t, uint64(7), w.NextSeq(), "bulk stops with one live batch of pending capacity free")
+
+		live := sizedEvent(rng)
+		require.NoError(t, w.Append(t.Context(), &live))
+		require.Equal(t, uint64(7), live.Seq)
+
+		close(gate)
+		require.NoError(t, <-bulkDone)
+		require.NoError(t, w.Close())
+		requireTiles(t, env.rows(), 22)
+	})
+}
+
+func TestHot_BulkLeavesUnfoldedReserveForLive(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := newHotEnv(t)
+		sink := &recSink{}
+		w := env.open(Config{MaxEventsPerBlock: 2, Hot: &HotConfig{
+			Sink:               sink,
+			BulkChunkMaxEvents: 2,
+			PendingBytes:       1 << 30,
+			OverflowMaxEvents:  2,
+			MaxUnfoldedEvents:  8,
+		}})
+		rng := rand.New(rand.NewPCG(14, 14))
+		bulkDone := make(chan error, 1)
+		go func() { bulkDone <- w.AppendBatch(WithClass(t.Context(), ClassBulk), sizedEvents(rng, 8)) }()
+		synctest.Wait()
+		require.Equal(t, uint64(7), w.NextSeq(), "bulk stops with one live batch of unfolded capacity free")
+
+		live := sizedEvent(rng)
+		require.NoError(t, w.Append(t.Context(), &live))
+		require.Equal(t, uint64(7), live.Seq)
+		require.NoError(t, w.Flush(t.Context()))
+
+		blocks, _ := sink.snapshot()
+		require.Len(t, blocks, 3)
+		for _, block := range blocks {
+			block.Folded()
+		}
+		require.NoError(t, <-bulkDone)
+		require.NoError(t, w.Close())
+		requireTiles(t, env.rows(), 10)
+	})
+}
+
+func TestHot_BulkUnfoldedReserveAllowsBlockCompletion(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := newHotEnv(t)
+		sink := &recSink{}
+		w := env.open(Config{MaxEventsPerBlock: 4, Hot: &HotConfig{
+			Sink:               sink,
+			BulkChunkMaxEvents: 2,
+			PendingBytes:       1 << 30,
+			OverflowMaxEvents:  2,
+			MaxUnfoldedEvents:  4,
+			BlockMaxAge:        time.Hour,
+		}})
+
+		started := time.Now()
+		rng := rand.New(rand.NewPCG(15, 15))
+		require.NoError(t, w.AppendBatch(WithClass(t.Context(), ClassBulk), sizedEvents(rng, 4)))
+		require.Less(t, time.Since(started), time.Second, "bulk must fill a block without waiting for its age cut")
+
+		require.NoError(t, w.Flush(t.Context()))
+		blocks, _ := sink.snapshot()
+		require.Len(t, blocks, 1)
+		blocks[0].Folded()
+		require.NoError(t, w.Close())
+	})
+}
+
 // Live latency stays bounded while a bulk flood runs: bulk permits bound the
 // pointer uploads a live batch can queue behind (design §10.5).
 func TestHot_LiveLatencyUnderBulkFlood(t *testing.T) {

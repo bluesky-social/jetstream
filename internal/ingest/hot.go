@@ -172,7 +172,8 @@ type HotConfig struct {
 	BulkChunkMaxEvents int
 	// BulkPendingBytes is the bulk permit pool (rule 6), PendingBytes the
 	// total frozen-uncommitted cap (rule 8), and MaxUnfoldedEvents the
-	// committed-but-unfolded cap (rule 9).
+	// committed-but-unfolded cap (rule 9). Bulk admission leaves up to one
+	// maximum live overflow batch free in each shared cap.
 	BulkPendingBytes  int64
 	PendingBytes      int64
 	MaxUnfoldedEvents int64
