@@ -40,6 +40,49 @@ func LoadSnapshot(ctx context.Context, rtx ReadTx) (*Snapshot, error) {
 	return LoadSnapshotFrames(ctx, rtx, ^uint64(0))
 }
 
+// LoadActiveSnapshot reads only the state needed to check and resume active
+// and hot ingestion: the archive row, segment rows, active blocks, hot batches
+// (with inline frames at or above framesFrom), the objects referenced by
+// active blocks and hot batches, and SnapshotMetaKeys. It skips sealed
+// generations, generation blocks, and sealed-only objects so session-start
+// rebuild cost stays O(active + hot) instead of O(archive).
+func LoadActiveSnapshot(ctx context.Context, rtx ReadTx, framesFrom uint64) (*Snapshot, error) {
+	s := &Snapshot{Generations: map[uint64]GenerationRow{}, GenerationBlocks: map[uint64][]GenerationBlockRow{}}
+	var err error
+	if s.Archive, err = rtx.Archive(ctx); err != nil {
+		return nil, err
+	}
+	if s.Segments, err = rtx.SegmentsSince(ctx, 0); err != nil {
+		return nil, err
+	}
+	if s.ActiveBlocks, err = rtx.ActiveBlocksSince(ctx, 0); err != nil {
+		return nil, err
+	}
+	if s.HotBatches, err = rtx.HotBatches(ctx, framesFrom); err != nil {
+		return nil, err
+	}
+	if refObjs := s.ReferencedObjects(); len(refObjs) > 0 {
+		objs, err := rtx.Objects(ctx, refObjs)
+		if err != nil {
+			return nil, err
+		}
+		s.Objects = make(map[uint64]ObjectRow, len(objs))
+		for _, o := range objs {
+			s.Objects[o.ID] = o
+		}
+	} else {
+		s.Objects = map[uint64]ObjectRow{}
+	}
+	keys := make([][]byte, len(SnapshotMetaKeys))
+	for i, k := range SnapshotMetaKeys {
+		keys[i] = []byte(k)
+	}
+	if s.Meta, err = rtx.MetaGet(ctx, keys); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 // LoadSnapshotFrames is LoadSnapshot, loading the inline frames of the hot
 // batches whose first seq is at least framesFrom.
 func LoadSnapshotFrames(ctx context.Context, rtx ReadTx, framesFrom uint64) (*Snapshot, error) {
@@ -132,6 +175,10 @@ type InvariantOptions struct {
 	// Cheap skips the checks that decode every generation header, for the
 	// leader's session-start check on a large archive.
 	Cheap bool
+	// ActiveOnly skips sealed generation, generation_blocks, and sealed-object
+	// checks, matching LoadActiveSnapshot. Segment index contiguity and active
+	// vs. sealed state/generation-ID checks still run.
+	ActiveOnly bool
 }
 
 // CheckInvariants checks the design §9.3 invariants over s. It returns a
@@ -215,6 +262,12 @@ func checkNamespace(s *Snapshot, ns Namespace, opts InvariantOptions) error {
 		if (seg.State == Active) != last {
 			return Corruptf(SourceInvariant, "invariant 2: %s segment %d is %s at position %d of %d", ns, seg.Index, seg.State, i, len(segs))
 		}
+		if seg.State == Sealed && seg.GenerationID == 0 {
+			return Corruptf(SourceInvariant, "invariant 2: %s sealed segment %d has no generation", ns, seg.Index)
+		}
+		if seg.State == Active && seg.GenerationID != 0 {
+			return Corruptf(SourceInvariant, "invariant 2: %s active segment %d names generation %d", ns, seg.Index, seg.GenerationID)
+		}
 	}
 	if len(segs) == 0 {
 		if len(blocks) > 0 || next != 1 || (ns == Main && len(s.HotBatches) > 0) {
@@ -230,43 +283,45 @@ func checkNamespace(s *Snapshot, ns Namespace, opts InvariantOptions) error {
 
 	// Invariant 1, sealed part: generations tile [1, ...) in index order.
 	expect := uint64(1)
-	for _, seg := range segs {
-		if seg.State != Sealed {
-			continue
-		}
-		g, ok := s.Generations[seg.GenerationID]
-		if !ok || g.Namespace != ns || g.Segment != seg.Index {
-			return Corruptf(SourceInvariant, "invariant 2: %s segment %d names generation %d, which is not its own", ns, seg.Index, seg.GenerationID)
-		}
-		gbs := s.GenerationBlocks[g.ID]
-		for i, gb := range gbs {
-			if gb.Ordinal != i {
-				return Corruptf(SourceInvariant, "invariant 3: %s segment %d generation %d block ordinal %d at position %d", ns, seg.Index, g.ID, gb.Ordinal, i)
+	if !opts.ActiveOnly {
+		for _, seg := range segs {
+			if seg.State != Sealed {
+				continue
 			}
+			g, ok := s.Generations[seg.GenerationID]
+			if !ok || g.Namespace != ns || g.Segment != seg.Index {
+				return Corruptf(SourceInvariant, "invariant 2: %s segment %d names generation %d, which is not its own", ns, seg.Index, seg.GenerationID)
+			}
+			gbs := s.GenerationBlocks[g.ID]
+			for i, gb := range gbs {
+				if gb.Ordinal != i {
+					return Corruptf(SourceInvariant, "invariant 3: %s segment %d generation %d block ordinal %d at position %d", ns, seg.Index, g.ID, gb.Ordinal, i)
+				}
+			}
+			if opts.Cheap {
+				continue
+			}
+			hdr, err := segment.ReadSealedHeader(bytes.NewReader(g.Header))
+			if err != nil {
+				return Corruptf(SourceGeneration, "%s segment %d generation %d header: %v", ns, seg.Index, g.ID, err)
+			}
+			if int(hdr.BlockCount) != len(gbs) {
+				return Corruptf(SourceInvariant, "invariant 1: %s segment %d header has %d blocks; catalog has %d", ns, seg.Index, hdr.BlockCount, len(gbs))
+			}
+			if hdr.BlockCount == 0 {
+				// An empty seal covers no seqs. A compacted segment can hold
+				// no events, but its header keeps the source's seq bounds
+				// (§12.2), so it still tiles.
+				continue
+			}
+			if hdr.MinSeq != expect && !Bridges(gaps, expect, hdr.MinSeq) {
+				return Corruptf(SourceInvariant, "invariant 1: %s segment %d starts at seq %d, want %d", ns, seg.Index, hdr.MinSeq, expect)
+			}
+			held = append(held, seqspace.BlockRange{Min: hdr.MinSeq, Max: hdr.MinSeq}, seqspace.BlockRange{Min: hdr.MaxSeq, Max: hdr.MaxSeq})
+			expect = hdr.MaxSeq + 1
 		}
-		if opts.Cheap {
-			continue
-		}
-		hdr, err := segment.ReadSealedHeader(bytes.NewReader(g.Header))
-		if err != nil {
-			return Corruptf(SourceGeneration, "%s segment %d generation %d header: %v", ns, seg.Index, g.ID, err)
-		}
-		if int(hdr.BlockCount) != len(gbs) {
-			return Corruptf(SourceInvariant, "invariant 1: %s segment %d header has %d blocks; catalog has %d", ns, seg.Index, hdr.BlockCount, len(gbs))
-		}
-		if hdr.BlockCount == 0 {
-			// An empty seal covers no seqs. A compacted segment can hold
-			// no events, but its header keeps the source's seq bounds
-			// (§12.2), so it still tiles.
-			continue
-		}
-		if hdr.MinSeq != expect && !Bridges(gaps, expect, hdr.MinSeq) {
-			return Corruptf(SourceInvariant, "invariant 1: %s segment %d starts at seq %d, want %d", ns, seg.Index, hdr.MinSeq, expect)
-		}
-		held = append(held, seqspace.BlockRange{Min: hdr.MinSeq, Max: hdr.MinSeq}, seqspace.BlockRange{Min: hdr.MaxSeq, Max: hdr.MaxSeq})
-		expect = hdr.MaxSeq + 1
 	}
-	if opts.Cheap && len(segs) > 1 {
+	if (opts.Cheap || opts.ActiveOnly) && len(segs) > 1 {
 		// Without headers, resume from the first active or hot seq.
 		expect = 0
 	}
@@ -283,7 +338,7 @@ func checkNamespace(s *Snapshot, ns Namespace, opts InvariantOptions) error {
 		if expect == 0 {
 			expect = b.MinSeq
 		}
-		if (b.MinSeq != expect && !Bridges(gaps, expect, b.MinSeq)) || b.MaxSeq < b.MinSeq || b.MaxSeq-b.MinSeq+1 != uint64(b.EventCount) {
+		if b.MinSeq == 0 || (b.MinSeq != expect && !Bridges(gaps, expect, b.MinSeq)) || b.MaxSeq < b.MinSeq || b.MaxSeq-b.MinSeq+1 != uint64(b.EventCount) {
 			return Corruptf(SourceInvariant, "invariant 1: %s segment %d block %d covers [%d,%d] with %d events, want start %d",
 				ns, b.Segment, b.Ordinal, b.MinSeq, b.MaxSeq, b.EventCount, expect)
 		}
@@ -320,7 +375,7 @@ func checkHot(s *Snapshot, ns Namespace, expect, next uint64, opts InvariantOpti
 		if expect == 0 {
 			expect = h.FirstSeq
 		}
-		if h.FirstSeq != expect || h.LastSeq < h.FirstSeq || h.LastSeq-h.FirstSeq+1 != uint64(h.EventCount) {
+		if h.FirstSeq == 0 || h.FirstSeq != expect || h.LastSeq < h.FirstSeq || h.LastSeq-h.FirstSeq+1 != uint64(h.EventCount) {
 			return Corruptf(SourceInvariant, "invariant 5: hot batch [%d,%d] with %d events, want start %d",
 				h.FirstSeq, h.LastSeq, h.EventCount, expect)
 		}

@@ -81,8 +81,9 @@ type StorageConfig struct {
 // PGConfig is JETSTREAM_PG_*.
 type PGConfig struct {
 	// URL is a libpq connection string or URL. It holds a password.
-	URL      string
-	MaxConns int
+	URL                  string
+	MaxConns             int
+	ReadStatementTimeout time.Duration
 }
 
 // S3Config is JETSTREAM_S3_*. Credentials are not configured here: they come
@@ -140,7 +141,10 @@ type GCConfig struct {
 func DefaultStorageConfig() StorageConfig {
 	return StorageConfig{
 		Mode: StorageLocal,
-		PG:   PGConfig{MaxConns: pgstore.DefaultMaxConns},
+		PG: PGConfig{
+			MaxConns:             pgstore.DefaultMaxConns,
+			ReadStatementTimeout: pgstore.DefaultReadStatementTimeout,
+		},
 		S3: S3Config{
 			UploadConcurrency: s3.DefaultUploadConcurrency,
 			ReadConcurrency:   s3.DefaultReadConcurrency,
@@ -228,6 +232,7 @@ func (c StorageConfig) Validate(opts Options) error {
 		}
 	}
 	for name, d := range map[string]time.Duration{
+		"JETSTREAM_PG_READ_STATEMENT_TIMEOUT":     c.PG.ReadStatementTimeout,
 		"JETSTREAM_S3_RETRY_TIMEOUT":              c.S3.RetryTimeout,
 		"JETSTREAM_S3_READ_RETRY_TIMEOUT":         c.S3.ReadRetryTimeout,
 		"JETSTREAM_LEADER_LEASE":                  c.Leader.Lease,
@@ -308,7 +313,8 @@ func (c StorageConfig) LogValue() slog.Value {
 
 // String describes the config with the password redacted.
 func (c PGConfig) String() string {
-	return fmt.Sprintf("{URL:%q MaxConns:%d}", pgstore.RedactURL(c.URL), c.MaxConns)
+	return fmt.Sprintf("{URL:%q MaxConns:%d ReadStatementTimeout:%s}",
+		pgstore.RedactURL(c.URL), c.MaxConns, c.ReadStatementTimeout)
 }
 
 // GoString redacts %#v the same way.
@@ -319,6 +325,7 @@ func (c PGConfig) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("url", pgstore.RedactURL(c.URL)),
 		slog.Int("max_conns", c.MaxConns),
+		slog.Duration("read_statement_timeout", c.ReadStatementTimeout),
 	)
 }
 

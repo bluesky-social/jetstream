@@ -116,33 +116,75 @@ func (s *Store) MetaScan(ctx context.Context, lower, upper []byte, limit int) ([
 }
 
 func (s *Store) metaScan(ctx context.Context, lower, upper []byte, limit int) ([]MetaKV, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
+	// Pipeline BEGIN READ ONLY, transaction-local statement_timeout, the page
+	// scan, and COMMIT into one round trip so wide metadata scans use
+	// readTimeout without adding WAN latency or altering the pool's short
+	// write statement_timeout.
+	b := &pgx.Batch{}
+	b.Queue(`BEGIN READ ONLY`)
+	b.Queue(`SELECT set_config('statement_timeout', $1, true)`, durationParam(s.readTimeout))
 	if upper == nil {
-		rows, err = s.pool.Query(ctx,
+		b.Queue(
 			`SELECT key, value FROM metadata_kv
 			 WHERE key >= $1
 			 ORDER BY key LIMIT $2`, nonNil(lower), limit)
 	} else {
-		rows, err = s.pool.Query(ctx,
+		b.Queue(
 			`SELECT key, value FROM metadata_kv
 			 WHERE key >= $1 AND key < $2
 			 ORDER BY key LIMIT $3`, nonNil(lower), upper, limit)
 	}
+	b.Queue(`COMMIT`)
+
+	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer conn.Release()
+
+	br := conn.SendBatch(ctx, b)
+	out, err := scanMetaBatch(br)
+	if cerr := br.Close(); err == nil && cerr != nil {
+		err = cerr
+	}
+	if err != nil {
+		if !conn.Conn().IsClosed() && conn.Conn().PgConn().TxStatus() != 'I' {
+			_, _ = conn.Exec(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func scanMetaBatch(br pgx.BatchResults) ([]MetaKV, error) {
+	if _, err := br.Exec(); err != nil {
+		return nil, err
+	}
+	var ignored string
+	if err := br.QueryRow().Scan(&ignored); err != nil {
+		return nil, err
+	}
+	rows, err := br.Query()
+	if err != nil {
+		return nil, err
+	}
 	var out []MetaKV
 	for rows.Next() {
 		var kv MetaKV
 		if err := rows.Scan(&kv.Key, &kv.Value); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		kv.Key, kv.Value = nonNil(kv.Key), nonNil(kv.Value)
 		out = append(out, kv)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if _, err := br.Exec(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

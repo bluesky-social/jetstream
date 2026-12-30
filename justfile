@@ -79,16 +79,27 @@ clean:
 # compose.yaml) and wait until they are healthy and provisioned. Idempotent.
 # All state lives in tmpfs, so `just down` discards it; `just down up` resets.
 up:
-    docker compose up --detach --wait --wait-timeout 120 --remove-orphans --quiet-pull postgres seaweedfs minio
+    docker compose up --detach --wait --wait-timeout 120 --remove-orphans --quiet-pull postgres seaweedfs minio toxiproxy
     @# One-shot provisioning runs via `run` so its exit status gates this
     @# recipe; `up --wait` does not wait for or check one-shot containers.
     docker compose run --rm --quiet-pull s3-init
     @echo
-    @echo "postgres   postgres://jetstream:jetstream@127.0.0.1:15432/jetstream?sslmode=disable"
+    @echo "postgres   postgres://jetstream:jetstream@127.0.0.1:15432/jetstream?sslmode=disable (toxiproxy :15433)"
     @echo "           read-only: postgres://jetstream_reader:jetstream_reader@127.0.0.1:15432/jetstream?sslmode=disable"
-    @echo "seaweedfs  http://127.0.0.1:18333 (path-style)"
-    @echo "minio      http://127.0.0.1:19000 (path-style); console http://127.0.0.1:19001 (admin / admin-dev-secret)"
+    @echo "seaweedfs  http://127.0.0.1:18333 (path-style; toxiproxy :18334)"
+    @echo "minio      http://127.0.0.1:19000 (path-style; toxiproxy :19002); console http://127.0.0.1:19001 (admin / admin-dev-secret)"
+    @echo "toxiproxy  http://127.0.0.1:8474 (\`just net-profile status\`)"
     @echo "s3         bucket=jetstream AWS_ACCESS_KEY_ID=jetstream AWS_SECRET_ACCESS_KEY=jetstream-dev-secret AWS_REGION=us-east-1"
+
+# Apply a local WAN/fault network profile on the `just up` Toxiproxy sidecar
+# (or hold a Postgres lock stall). Run `just net-profile` with no args for help.
+[positional-arguments]
+net-profile *ARGS:
+    bash ./testing/devenv/net-profile.sh "$@"
+
+# Clear all Toxiproxy network faults on the local dev stack.
+net-reset:
+    bash ./testing/devenv/net-profile.sh reset
 
 # Stop the local dev dependencies and delete their containers, networks, and
 # volumes. Fails if anything from the compose project survives.
@@ -167,6 +178,40 @@ storagebench *ARGS:
     # Dev credentials from compose.yaml, never real secrets.
     export JETSTREAM_BENCH_PG_URL="${STORAGEBENCH_PG_URL:-postgres://jetstream:jetstream@127.0.0.1:15432/jetstream?sslmode=disable}"
     export JETSTREAM_S3_ENDPOINT="${STORAGEBENCH_S3_ENDPOINT:-http://127.0.0.1:18333}"
+    export JETSTREAM_S3_REGION=us-east-1
+    export JETSTREAM_S3_BUCKET=jetstream
+    export AWS_ACCESS_KEY_ID=jetstream
+    export AWS_SECRET_ACCESS_KEY=jetstream-dev-secret
+    go run ./cmd/storagebench {{ARGS}}
+
+# Same as `just storagebench`, except fixtures seed over direct local ports
+# (:15432 / :18333) and the timed pod-start / scan probes run through the
+# Toxiproxy WAN ports (:15433 / :18334). Pair with `just net-profile pop1-*`.
+storagebench-wan *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    running="$(docker compose ps --status running --services)"
+    for svc in postgres seaweedfs minio toxiproxy; do
+        if ! grep -qx "${svc}" <<<"${running}"; then
+            echo "storagebench-wan: ${svc} is not running; run \`just up\` first" >&2
+            exit 1
+        fi
+    done
+    export JETSTREAM_BENCH_PG_URL="${STORAGEBENCH_PG_URL:-postgres://jetstream:jetstream@127.0.0.1:15432/jetstream?sslmode=disable}"
+    export JETSTREAM_BENCH_PROBE_PG_URL="${STORAGEBENCH_PROBE_PG_URL:-postgres://jetstream:jetstream@127.0.0.1:15433/jetstream?sslmode=disable}"
+    export JETSTREAM_S3_ENDPOINT="${STORAGEBENCH_S3_ENDPOINT:-http://127.0.0.1:18333}"
+    default_probe_s3=""
+    case "${JETSTREAM_S3_ENDPOINT%/}" in
+    http://127.0.0.1:19000|http://localhost:19000) default_probe_s3="http://127.0.0.1:19002" ;;
+    http://127.0.0.1:18333|http://localhost:18333) default_probe_s3="http://127.0.0.1:18334" ;;
+    *)
+        if [[ -z "${STORAGEBENCH_PROBE_S3_ENDPOINT:-}" ]]; then
+            echo "storagebench-wan: set STORAGEBENCH_PROBE_S3_ENDPOINT for custom S3 endpoint ${JETSTREAM_S3_ENDPOINT}" >&2
+            exit 1
+        fi
+        ;;
+    esac
+    export JETSTREAM_BENCH_PROBE_S3_ENDPOINT="${STORAGEBENCH_PROBE_S3_ENDPOINT:-${default_probe_s3}}"
     export JETSTREAM_S3_REGION=us-east-1
     export JETSTREAM_S3_BUCKET=jetstream
     export AWS_ACCESS_KEY_ID=jetstream

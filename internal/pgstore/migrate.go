@@ -88,6 +88,9 @@ func (s *Store) Initialize(ctx context.Context, archiveID [16]byte) error {
 		if err != nil {
 			return fmt.Errorf("pgstore: insert archive row: %w", err)
 		}
+		if _, err := tx.Exec(ctx, leaderLeaseDDL); err != nil {
+			return fmt.Errorf("pgstore: create leader_lease table: %w", err)
+		}
 		return nil
 	})
 }

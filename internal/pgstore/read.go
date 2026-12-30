@@ -44,6 +44,17 @@ func (s *Store) BeginRead(ctx context.Context) (catalog.ReadTx, error) {
 		span.End()
 		return nil, fmt.Errorf("pgstore: begin read: %w", err)
 	}
+	if s.readTimeout > 0 {
+		var ignored string
+		if err := ptx.QueryRow(ctx, `SELECT set_config('statement_timeout', $1, true)`, durationParam(s.readTimeout)).Scan(&ignored); err != nil {
+			_ = ptx.Rollback(context.WithoutCancel(ctx))
+			s.metrics.observe(txKindRead, start, true)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "read_timeout")
+			span.End()
+			return nil, fmt.Errorf("pgstore: set read statement_timeout: %w", err)
+		}
+	}
 	return &readTx{tx: ptx, metrics: s.metrics, limits: s.readLimits, span: span, start: start}, nil
 }
 
@@ -110,15 +121,21 @@ func (r *readTx) SegmentsSince(ctx context.Context, rev uint64) ([]catalog.Segme
 }
 
 func (r *readTx) Generations(ctx context.Context, ids []uint64) ([]catalog.GenerationRow, error) {
-	rows, err := r.tx.Query(ctx,
-		`SELECT `+generationCols+`
-		 FROM segment_generations WHERE generation_id = ANY($1::bigint[]) ORDER BY generation_id`, int64s(ids))
-	if err != nil {
-		return nil, r.fail("generations", err)
-	}
-	out, err := collectGenerations(rows)
-	if err != nil {
-		return nil, r.fail("generations", err)
+	var out []catalog.GenerationRow
+	for _, chunk := range readChunks(ids, r.limits.generations) {
+		rows, err := r.tx.Query(ctx,
+			`SELECT `+generationCols+`
+			 FROM segment_generations WHERE generation_id = ANY($1::bigint[]) ORDER BY generation_id`, chunk)
+		if err != nil {
+			return nil, r.fail("generations", err)
+		}
+		got, err := pgx.AppendRows(out, rows, func(row pgx.CollectableRow) (catalog.GenerationRow, error) {
+			return scanGeneration(row)
+		})
+		if err != nil {
+			return nil, r.fail("generations", err)
+		}
+		out = got
 	}
 	return out, nil
 }
@@ -130,14 +147,15 @@ func collectGenerations(rows pgx.Rows) ([]catalog.GenerationRow, error) {
 }
 
 // readStatementObjects and readStatementGenerations cap the IDs one read
-// statement looks up. A follower's first load reads every object row the
-// catalog references, about 5.7M in pop2 at 1.6 TiB, and one statement that
-// size outlasts statement_timeout, so no pod could start. Split, the
-// statements still share the transaction's snapshot. A generation is about
-// a thousand blocks, so readStatementGenerations bounds the rows similarly.
+// statement looks up. A follower's first load reads every generation,
+// generation_blocks, and object row the catalog references, about 5.7M+
+// objects in production, and one statement that size outlasts
+// statement_timeout, so no pod could start. Split, the statements still share
+// the transaction's snapshot. A generation is about a thousand blocks, so
+// readStatementGenerations bounds both Generations and GenerationBlocks.
 const (
 	readStatementObjects     = 100_000
-	readStatementGenerations = 256
+	readStatementGenerations = 128
 )
 
 // readLimits is the per-statement ID caps a read transaction uses; tests

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +104,62 @@ func TestStorageValidate_BackendReplacesPGAndS3(t *testing.T) {
 	require.ErrorContains(t, opts.Storage.Validate(opts), "JETSTREAM_PG_URL is required")
 	opts.StorageBackend = jetstreamdtest.New(storagefake.Config{}).Backend
 	require.NoError(t, opts.Storage.Validate(opts))
+}
+
+// A transient DB error during startup's first catalog load retries instead of
+// failing Build and crash-looping the pod; fatal corruption still fails fast.
+func TestBuildDisaggregated_FirstCatalogLoadRetriesTransient(t *testing.T) {
+	t.Parallel()
+	t.Run("recovers after transient read error", func(t *testing.T) {
+		t.Parallel()
+		fake := jetstreamdtest.New(storagefake.Config{})
+		faulty := &flakyReadDB{DB: fake.DB, failReads: 1, err: errors.New("statement timeout (SQLSTATE 57014)")}
+		fake.Backend.DB = faulty
+		rt, err := jetstreamd.Build(t.Context(), disaggOptions(t, fake.Backend))
+		require.NoError(t, err)
+		require.Equal(t, int64(2), faulty.calls.Load())
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, rt.Close(closeCtx))
+	})
+
+	t.Run("fatal corruption does not retry", func(t *testing.T) {
+		t.Parallel()
+		fake := jetstreamdtest.New(storagefake.Config{})
+		faulty := &flakyReadDB{DB: fake.DB, failReads: 5, err: catalog.Corruptf(catalog.SourceInvariant, "broken archive")}
+		fake.Backend.DB = faulty
+		_, err := jetstreamd.Build(t.Context(), disaggOptions(t, fake.Backend))
+		require.Error(t, err)
+		_, ok := catalog.IsCorruption(err)
+		require.True(t, ok, "got %v", err)
+		require.Equal(t, int64(1), faulty.calls.Load(), "corruption must fail immediately without retrying")
+	})
+
+	t.Run("canceled context stops retrying and preserves last error", func(t *testing.T) {
+		t.Parallel()
+		fake := jetstreamdtest.New(storagefake.Config{})
+		faulty := &flakyReadDB{DB: fake.DB, failReads: 100, err: errors.New("statement timeout (SQLSTATE 57014)")}
+		fake.Backend.DB = faulty
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		_, err := jetstreamd.Build(ctx, disaggOptions(t, fake.Backend))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "SQLSTATE 57014")
+	})
+}
+
+type flakyReadDB struct {
+	catalog.DB
+	failReads int64
+	calls     atomic.Int64
+	err       error
+}
+
+func (d *flakyReadDB) BeginRead(ctx context.Context) (catalog.ReadTx, error) {
+	if d.calls.Add(1) <= d.failReads {
+		return nil, d.err
+	}
+	return d.DB.BeginRead(ctx)
 }
 
 // A catalog in merging without its bootstrap_live namespace cannot come from

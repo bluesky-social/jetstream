@@ -52,8 +52,9 @@ type activeSegment struct {
 	blocks []catalog.ActiveBlockRow
 }
 
-// generation is one sealed segment generation: everything getSegment and
-// getBlock serve, and the footer's block index.
+// generation is one sealed segment generation's header/footer metadata. Per-
+// block object IDs and ObjectRows live in Follower.genBlocks (loaded on demand
+// for cold-start generations and populated directly on incremental seals).
 type generation struct {
 	id        uint64
 	ns        catalog.Namespace
@@ -63,9 +64,6 @@ type generation struct {
 	createdAt time.Time
 	footerID  uint64
 	footerLen int64
-	blockIDs  []uint64
-	// blockLens are the blocks' compressed (object) lengths.
-	blockLens []int64
 	blocks    []segment.BlockInfo
 	size      int64
 }
@@ -82,12 +80,13 @@ func (g *generation) view() catalog.SegmentView {
 	}
 }
 
-// locate implements the View's locator. Sealed segments map to their
-// generation's block objects; the tail's blocks were located when the view
-// was built.
+// locate implements the View's locator. Sealed blocks carry an empty
+// ObjectBlock whose object ID is resolved on demand from Follower.genBlocks
+// inside Fetch and BlockCacheKey; tail blocks were located when the view was
+// built.
 func (m *mirror) locate(s catalog.SegmentView, i int) catalog.Locator {
 	if s.State == catalog.Sealed {
-		return catalog.ObjectBlock{ObjectID: m.gens[s.Generation].blockIDs[i]}
+		return catalog.ObjectBlock{}
 	}
 	return m.tailLocs[s.Namespace][i]
 }
@@ -140,16 +139,13 @@ func (x objIndex) compacted(ids func(yield func(uint64) bool)) objIndex {
 	return objIndex{base: base}
 }
 
-// referencedObjects yields every object ID m references, with repeats.
+// referencedObjects yields every object ID m keeps in m.objects (sealed
+// footers, active blocks, and pointer hot batches). Sealed block objects live
+// in Follower.genBlocks's bounded LRU instead of an unbounded O(archive) map.
 func (m *mirror) referencedObjects(yield func(uint64) bool) {
 	for _, g := range m.gens {
 		if !yield(g.footerID) {
 			return
-		}
-		for _, id := range g.blockIDs {
-			if !yield(id) {
-				return
-			}
 		}
 	}
 	for _, a := range m.active {

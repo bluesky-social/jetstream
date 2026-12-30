@@ -1,8 +1,10 @@
 package maintainer_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
@@ -281,6 +283,86 @@ func TestRebuild_ChecksInvariants(t *testing.T) {
 	require.ErrorAs(t, e.s.Err(), &corrupt, "the session ended")
 	require.ErrorAs(t, m.Close(), &corrupt)
 	require.Empty(t, e.snapshot().ActiveBlocks)
+}
+
+// Rebuild must not read sealed generations or generation_blocks, and must only
+// look up objects referenced by active blocks or hot batches.
+func TestRebuild_SkipsSealedCatalogReads(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	evs := testEvents(rand.New(rand.NewPCG(7, 7)), 3*blockEvents)
+
+	// Seal two segments, then leave one hot batch open on segment 2.
+	m := e.maintainer(maintainer.Config{MaxSegmentBytes: 1})
+	w := e.writer(m, ingest.HotConfig{})
+	appendAll(t, t.Context(), w, evs[:2*blockEvents])
+	require.NoError(t, w.Close())
+	require.NoError(t, m.Sync(t.Context()))
+	require.NoError(t, m.Close())
+
+	e.restart()
+	m = e.maintainer(maintainer.Config{MaxSegmentBytes: 1 << 20})
+	w = e.writer(&dropSink{Maintainer: m}, ingest.HotConfig{})
+	appendAll(t, t.Context(), w, evs[2*blockEvents:2*blockEvents+3])
+	require.NoError(t, w.Close())
+	require.NoError(t, m.Close())
+
+	// Next session runs Rebuild over a DB wrapper that fails on sealed reads.
+	e.restart()
+	guarded := &noSealedReadsDB{DB: e.db}
+	sess := catalog.NewSession(catalog.SessionConfig{DB: guarded, Epoch: e.lease.Epoch()})
+	m, err := maintainer.Open(t.Context(), maintainer.Config{
+		Session:           sess,
+		Uploader:          e.up,
+		Objects:           e.reader,
+		MaxEventsPerBlock: blockEvents,
+		MaxSegmentBytes:   1 << 20,
+		Logger:            slog.New(slog.DiscardHandler),
+	})
+	require.NoError(t, err)
+	open, err := m.Rebuild(t.Context(), maintainer.RebuildConfig{BlockMaxAge: time.Hour})
+	require.NoError(t, err)
+	require.NotNil(t, open)
+	require.Len(t, open.Events, 3)
+	require.NoError(t, m.Close())
+	require.Zero(t, guarded.genCalls.Load(), "Rebuild must not read segment_generations")
+	require.Zero(t, guarded.genBlockCalls.Load(), "Rebuild must not read generation_blocks")
+	require.Zero(t, guarded.objCalls.Load(), "inline-only active state must not query objects")
+}
+
+type noSealedReadsDB struct {
+	catalog.DB
+	genCalls      atomic.Int64
+	genBlockCalls atomic.Int64
+	objCalls      atomic.Int64
+}
+
+func (d *noSealedReadsDB) BeginRead(ctx context.Context) (catalog.ReadTx, error) {
+	rtx, err := d.DB.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &noSealedReadsTx{ReadTx: rtx, db: d}, nil
+}
+
+type noSealedReadsTx struct {
+	catalog.ReadTx
+	db *noSealedReadsDB
+}
+
+func (r *noSealedReadsTx) Generations(ctx context.Context, ids []uint64) ([]catalog.GenerationRow, error) {
+	r.db.genCalls.Add(1)
+	return nil, errors.New("unexpected Generations read during Rebuild")
+}
+
+func (r *noSealedReadsTx) GenerationBlocks(ctx context.Context, ids []uint64) ([]catalog.GenerationBlockRow, error) {
+	r.db.genBlockCalls.Add(1)
+	return nil, errors.New("unexpected GenerationBlocks read during Rebuild")
+}
+
+func (r *noSealedReadsTx) Objects(ctx context.Context, ids []uint64) ([]catalog.ObjectRow, error) {
+	r.db.objCalls.Add(1)
+	return r.ReadTx.Objects(ctx, ids)
 }
 
 // finalSession rebuilds, folds the open block, and seals everything. A fault

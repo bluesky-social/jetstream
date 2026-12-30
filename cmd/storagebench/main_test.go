@@ -67,3 +67,16 @@ func TestRepoRowsDecode(t *testing.T) {
 	require.Equal(t, backfill.Counts{Total: 1000, Complete: 1000 - failed, Failed: failed}, c)
 	require.NotZero(t, failed)
 }
+
+func TestRedirectDBURL(t *testing.T) {
+	t.Parallel()
+	got, err := redirectDBURL(
+		"postgres://jetstream:jetstream@127.0.0.1:15432/jetstream_bench_abc?sslmode=disable",
+		"postgres://jetstream:jetstream@127.0.0.1:15433/jetstream?sslmode=disable",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "postgres://jetstream:jetstream@127.0.0.1:15433/jetstream_bench_abc?sslmode=disable", got)
+
+	_, err = redirectDBURL("postgres://127.0.0.1:15432/scratch", "not-a-host-url")
+	require.Error(t, err)
+}

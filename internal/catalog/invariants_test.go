@@ -117,4 +117,50 @@ func TestCheckInvariants(t *testing.T) {
 		require.Error(t, catalog.CheckInvariants(s, catalog.InvariantOptions{}))
 		require.NoError(t, catalog.CheckInvariants(s, catalog.InvariantOptions{Cheap: true}))
 	})
+	t.Run("active-only skips sealed generations and catches active corruption", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t, fakeBackend)
+		h.hot(1, 2)
+		h.hot(3, 5)
+		b1 := h.fold(1, 2)
+		b2 := h.fold(3, 5)
+		_, err := h.s.Seal(t.Context(), h.sealOf(0, []builtBlock{b1, b2}))
+		require.NoError(t, err)
+		h.hot(6, 7)
+		h.fold(6, 7)
+		h.hot(8, 10)
+
+		rtx, err := h.db.BeginRead(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = rtx.Close(t.Context()) }()
+		active, err := catalog.LoadActiveSnapshot(t.Context(), rtx, 0)
+		require.NoError(t, err)
+		require.Empty(t, active.Generations)
+		require.Empty(t, active.GenerationBlocks)
+		require.Len(t, active.Objects, 1, "only active/hot objects loaded, not sealed objects")
+		require.NoError(t, catalog.CheckInvariants(active, catalog.InvariantOptions{ActiveOnly: true}))
+
+		// Sealed segment missing generation ID is still caught.
+		badSeg := clone(active)
+		badSeg.Segments[0].GenerationID = 0
+		require.ErrorContains(t, catalog.CheckInvariants(badSeg, catalog.InvariantOptions{ActiveOnly: true}), "invariant 2")
+
+		// Active segment carrying a generation ID is still caught.
+		badActiveSeg := clone(active)
+		badActiveSeg.Segments[1].GenerationID = 99
+		require.ErrorContains(t, catalog.CheckInvariants(badActiveSeg, catalog.InvariantOptions{ActiveOnly: true}), "invariant 2")
+
+		// Zero seq in active block or hot batch is caught even when expect == 0.
+		badZeroBlock := clone(active)
+		badZeroBlock.ActiveBlocks[0].MinSeq = 0
+		badZeroBlock.ActiveBlocks[0].MaxSeq = 0
+		badZeroBlock.ActiveBlocks[0].EventCount = 1
+		require.ErrorContains(t, catalog.CheckInvariants(badZeroBlock, catalog.InvariantOptions{ActiveOnly: true}), "invariant 1")
+
+		badZeroHot := clone(active)
+		badZeroHot.ActiveBlocks = nil
+		badZeroHot.HotBatches = []catalog.HotBatchRow{{FirstSeq: 0, LastSeq: 0, EventCount: 1, Inline: true}}
+		badZeroHot.Meta[catalog.MainSeqKey] = catalog.EncodeSeq(1)
+		require.ErrorContains(t, catalog.CheckInvariants(badZeroHot, catalog.InvariantOptions{ActiveOnly: true}), "invariant 5")
+	})
 }

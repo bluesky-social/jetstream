@@ -36,6 +36,9 @@ func (f *Follower) Object(ctx context.Context, id uint64, refresh bool) (catalog
 				return r, true, nil
 			}
 		}
+		if r, ok := f.genBlocks.object(id); ok {
+			return r, true, nil
+		}
 	}
 	return protocol.DBRows{DB: f.cfg.DB}.Object(ctx, id, true)
 }
@@ -119,6 +122,7 @@ func (f *Follower) Fetch(ctx context.Context, ref catalog.BlockRef) ([]byte, err
 	case catalog.InlineBlock:
 		return loc.Frame, nil
 	case catalog.ObjectBlock:
+		objID := loc.ObjectID
 		if ref.Generation != 0 {
 			m := f.cur.Load()
 			if m == nil {
@@ -127,8 +131,19 @@ func (f *Follower) Fetch(ctx context.Context, ref catalog.BlockRef) ([]byte, err
 			if v, ok := m.sealed[ref.Namespace].Get(ref.Segment); !ok || v.Generation != ref.Generation {
 				return nil, fmt.Errorf("%w: %s segment %d generation %d", catalog.ErrStaleRef, ref.Namespace, ref.Segment, ref.Generation)
 			}
+			if objID == 0 {
+				g := m.gens[ref.Generation]
+				if g == nil || ref.Block < 0 || ref.Block >= len(g.blocks) {
+					return nil, fmt.Errorf("%w: %s segment %d generation %d block %d", catalog.ErrStaleRef, ref.Namespace, ref.Segment, ref.Generation, ref.Block)
+				}
+				bd, err := f.loadGenBlocks(ctx, g)
+				if err != nil {
+					return nil, err
+				}
+				objID = bd.blockIDs[ref.Block]
+			}
 		}
-		frame, err := f.rd.Get(ctx, loc.ObjectID)
+		frame, err := f.rd.Get(ctx, objID)
 		if errors.Is(err, objstore.ErrGone) {
 			return nil, fmt.Errorf("%w: %w", catalog.ErrStaleRef, err)
 		}
@@ -144,9 +159,18 @@ type inlineKey struct {
 	sum      [sha256.Size]byte
 }
 
+// sealedBlockKey names one immutable block within a sealed generation without
+// requiring its block->object row to be resident in genBlocks.
+type sealedBlockKey struct {
+	gen      uint64
+	checksum uint64
+	block    int
+}
+
 // BlockCacheKey returns the decoded-block cache key for ref (design §11.4):
-// a sealed block's object SHA-256, or an inline batch's first seq and frame
-// SHA-256. Active blocks and pointer hot batches are not cached.
+// a sealed block's immutable generation identity (always in-memory, zero I/O,
+// stable across genBlocks LRU evictions), or an inline batch's first seq and
+// frame SHA-256. Active blocks and pointer hot batches are not cached.
 func (f *Follower) BlockCacheKey(ref catalog.BlockRef) (any, bool) {
 	switch loc := ref.Loc.(type) {
 	case catalog.InlineBlock:
@@ -159,9 +183,11 @@ func (f *Follower) BlockCacheKey(ref catalog.BlockRef) (any, bool) {
 		if m == nil {
 			return nil, false
 		}
-		if r, ok := m.objects.get(loc.ObjectID); ok {
-			return r.SHA256, true
+		g, ok := m.gens[ref.Generation]
+		if !ok || ref.Block < 0 || ref.Block >= len(g.blocks) {
+			return nil, false
 		}
+		return sealedBlockKey{gen: g.id, checksum: g.header.Checksum, block: ref.Block}, true
 	}
 	return nil, false
 }

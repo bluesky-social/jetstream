@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime/pprof"
@@ -64,11 +65,22 @@ func newApp() *cli.Command {
 				Usage:   "PostgreSQL maintenance URL; its role needs CREATEDB. Each run uses a scratch database",
 				Sources: cli.EnvVars("JETSTREAM_BENCH_PG_URL"),
 			},
+			&cli.StringFlag{
+				Name:    "probe-pg-url",
+				Usage:   "Optional PostgreSQL URL (e.g. Toxiproxy :15433) used for timed probe phases while fixtures seed over --pg-url",
+				Sources: cli.EnvVars("JETSTREAM_BENCH_PROBE_PG_URL"),
+			},
 			&cli.StringFlag{Name: "s3-endpoint", Sources: cli.EnvVars("JETSTREAM_S3_ENDPOINT")},
+			&cli.StringFlag{
+				Name:    "probe-s3-endpoint",
+				Usage:   "Optional S3 endpoint (e.g. Toxiproxy :18334) used for timed probe phases while fixtures seed over --s3-endpoint",
+				Sources: cli.EnvVars("JETSTREAM_BENCH_PROBE_S3_ENDPOINT"),
+			},
 			&cli.StringFlag{Name: "s3-region", Value: "us-east-1", Sources: cli.EnvVars("JETSTREAM_S3_REGION")},
 			&cli.StringFlag{Name: "s3-bucket", Sources: cli.EnvVars("JETSTREAM_S3_BUCKET")},
 			&cli.BoolFlag{Name: "s3-path-style", Value: true, Sources: cli.EnvVars("JETSTREAM_S3_PATH_STYLE")},
 			&cli.IntFlag{Name: "pg-max-conns", Value: pgstore.DefaultMaxConns},
+			&cli.DurationFlag{Name: "pg-read-statement-timeout", Value: pgstore.DefaultReadStatementTimeout},
 			&cli.BoolFlag{Name: "keep", Usage: "Keep the scratch database instead of dropping it"},
 			&cli.StringFlag{Name: "log-level", Value: "warn", Usage: "debug|info|warn|error, for the components under test"},
 			&cli.StringFlag{Name: "cpuprofile", Usage: "Write a CPU profile of the whole run to this file"},
@@ -104,12 +116,14 @@ func newApp() *cli.Command {
 
 // bench is one run's scratch catalog and object prefix.
 type bench struct {
-	logger  *slog.Logger
-	pgURL   string // the scratch database: holds the password
-	pg      *pgstore.Store
-	blob    objstore.Blob
-	archive catalog.ArchiveRow
-	close   func()
+	logger     *slog.Logger
+	pgURL      string // the scratch database: holds the password
+	probePGURL string // optional proxy URL for timed probes (defaults to pgURL)
+	pg         *pgstore.Store
+	blob       objstore.Blob
+	probeBlob  objstore.Blob
+	archive    catalog.ArchiveRow
+	close      func()
 }
 
 func openBench(ctx context.Context, cmd *cli.Command) (*bench, error) {
@@ -126,17 +140,27 @@ func openBench(ctx context.Context, cmd *cli.Command) (*bench, error) {
 		return nil, errors.New("--s3-endpoint and --s3-bucket (JETSTREAM_S3_ENDPOINT, JETSTREAM_S3_BUCKET) are required")
 	}
 
-	url, drop, err := pgfixture.CreateDatabase(ctx, admin)
+	scratchURL, drop, err := pgfixture.CreateDatabase(ctx, admin)
 	if err != nil {
 		return nil, err
 	}
-	b := &bench{logger: logger, pgURL: url}
+	probeURL := scratchURL
+	if rawProbe := cmd.String("probe-pg-url"); rawProbe != "" {
+		probeURL, err = redirectDBURL(scratchURL, rawProbe)
+		if err != nil {
+			dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			_ = drop(dctx)
+			cancel()
+			return nil, fmt.Errorf("--probe-pg-url: %w", err)
+		}
+	}
+	b := &bench{logger: logger, pgURL: scratchURL, probePGURL: probeURL}
 	b.close = func() {
 		if b.pg != nil {
 			b.pg.Close()
 		}
 		if cmd.Bool("keep") {
-			fmt.Printf("kept scratch database %s\n", pgstore.RedactURL(url))
+			fmt.Printf("kept scratch database %s\n", pgstore.RedactURL(scratchURL))
 			return
 		}
 		dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -163,29 +187,89 @@ func openBench(ctx context.Context, cmd *cli.Command) (*bench, error) {
 
 	var prefix [8]byte
 	_, _ = rand.Read(prefix[:])
+	objPrefix := "storagebench/" + hex.EncodeToString(prefix[:]) + "/"
 	// Credentials come from the AWS default chain, as in production.
 	b.blob, err = s3.New(ctx, s3.Config{
 		Endpoint:  cmd.String("s3-endpoint"),
 		Region:    cmd.String("s3-region"),
 		Bucket:    cmd.String("s3-bucket"),
-		Prefix:    "storagebench/" + hex.EncodeToString(prefix[:]) + "/",
+		Prefix:    objPrefix,
 		PathStyle: cmd.Bool("s3-path-style"),
 	})
 	if err != nil {
 		return fail(err)
 	}
+	b.probeBlob = b.blob
+	if probeS3 := cmd.String("probe-s3-endpoint"); probeS3 != "" && probeS3 != cmd.String("s3-endpoint") {
+		b.probeBlob, err = s3.New(ctx, s3.Config{
+			Endpoint:  probeS3,
+			Region:    cmd.String("s3-region"),
+			Bucket:    cmd.String("s3-bucket"),
+			Prefix:    objPrefix,
+			PathStyle: cmd.Bool("s3-path-style"),
+		})
+		if err != nil {
+			return fail(err)
+		}
+	}
 	if err := objstore.Probe(ctx, b.blob, b.archive.ArchiveID); err != nil {
 		return fail(err)
 	}
-	fmt.Printf("database %s, archive %s, bucket %s at %s\n", pgstore.RedactURL(url),
+	fmt.Printf("database %s, archive %s, bucket %s at %s\n", pgstore.RedactURL(scratchURL),
 		objstore.FormatUUID(b.archive.ArchiveID), cmd.String("s3-bucket"), cmd.String("s3-endpoint"))
+	if b.probePGURL != b.pgURL {
+		fmt.Printf("probe    %s, s3 at %s\n", pgstore.RedactURL(b.probePGURL),
+			orDefault(cmd.String("probe-s3-endpoint"), cmd.String("s3-endpoint")))
+	}
 	return b, nil
+}
+
+func orDefault(v, def string) string {
+	if v != "" {
+		return v
+	}
+	return def
+}
+
+// redirectDBURL copies the scratch database name from scratchURL onto the
+// host/port/credentials of probeURL so fixtures seed fast on direct Postgres
+// while timed probes run through a WAN proxy (e.g. Toxiproxy :15433).
+func redirectDBURL(scratchURL, probeURL string) (string, error) {
+	su, err := url.Parse(scratchURL)
+	if err != nil {
+		return "", err
+	}
+	pu, err := url.Parse(probeURL)
+	if err != nil {
+		return "", err
+	}
+	if pu.Host == "" {
+		return "", errors.New("probe URL must include a host")
+	}
+	pu.Path = su.Path
+	return pu.String(), nil
 }
 
 // openStore opens another pool on the scratch database, as a second pod
 // would.
 func (b *bench) openStore(ctx context.Context, cmd *cli.Command, m *pgstore.Metrics) (*pgstore.Store, error) {
-	return pgstore.Open(ctx, pgstore.Config{URL: b.pgURL, MaxConns: int32(cmd.Int("pg-max-conns")), Metrics: m})
+	return pgstore.Open(ctx, pgstore.Config{
+		URL:                  b.pgURL,
+		MaxConns:             int32(cmd.Int("pg-max-conns")),
+		ReadStatementTimeout: cmd.Duration("pg-read-statement-timeout"),
+		Metrics:              m,
+	})
+}
+
+// openProbeStore opens a pool targeting probePGURL (e.g. Toxiproxy) for timed
+// measurement phases.
+func (b *bench) openProbeStore(ctx context.Context, cmd *cli.Command, m *pgstore.Metrics) (*pgstore.Store, error) {
+	return pgstore.Open(ctx, pgstore.Config{
+		URL:                  b.probePGURL,
+		MaxConns:             int32(cmd.Int("pg-max-conns")),
+		ReadStatementTimeout: cmd.Duration("pg-read-statement-timeout"),
+		Metrics:              m,
+	})
 }
 
 // pod is one simulated pod's metrics, on its own registry so two pods can
@@ -225,7 +309,7 @@ func (b *bench) newFollower(p *pod, db *pgstore.Store, cache *objcache.Cache, po
 	f, err := follower.New(follower.Config{
 		DB:              db,
 		Listener:        db,
-		Blob:            b.blob,
+		Blob:            b.probeBlob,
 		ArchiveID:       b.archive.ArchiveID,
 		Cache:           cache,
 		Manifest:        mft,

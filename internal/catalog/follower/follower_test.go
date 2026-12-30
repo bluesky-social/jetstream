@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -383,10 +384,16 @@ func TestFollower_FetcherStaleAndCacheKeys(t *testing.T) {
 			if ref.Generation != 0 {
 				kinds = append(kinds, "sealed")
 				require.True(t, ok)
-				require.IsType(t, [32]byte{}, key)
+				require.NotNil(t, key)
+				// Key stays stable before and after Fetch populates genBlocks.
+				_, err := f.Fetch(t.Context(), ref)
+				require.NoError(t, err)
+				keyAfter, okAfter := f.BlockCacheKey(ref)
+				require.True(t, okAfter)
+				require.Equal(t, key, keyAfter)
 				stale := ref
 				stale.Generation++
-				_, err := f.Fetch(t.Context(), stale)
+				_, err = f.Fetch(t.Context(), stale)
 				require.ErrorIs(t, err, catalog.ErrStaleRef)
 			} else {
 				kinds = append(kinds, "active")
@@ -508,4 +515,87 @@ func TestFollower_VisibilityLatencyLabelsLiveAndBulk(t *testing.T) {
 	require.InDelta(t, 4*0.05, after["live"].GetSampleSum(), 1e-6)
 	require.Equal(t, uint64(2), after["bulk"].GetSampleCount())
 	require.InDelta(t, 2*5.0, after["bulk"].GetSampleSum(), 1e-6)
+}
+
+type countingReadDB struct {
+	catalog.DB
+	genBlockCalls atomic.Int64
+	objLookups    atomic.Int64
+}
+
+func (d *countingReadDB) BeginRead(ctx context.Context) (catalog.ReadTx, error) {
+	rtx, err := d.DB.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &countingReadTx{ReadTx: rtx, db: d}, nil
+}
+
+type countingReadTx struct {
+	catalog.ReadTx
+	db *countingReadDB
+}
+
+func (r *countingReadTx) GenerationBlocks(ctx context.Context, ids []uint64) ([]catalog.GenerationBlockRow, error) {
+	r.db.genBlockCalls.Add(1)
+	return r.ReadTx.GenerationBlocks(ctx, ids)
+}
+
+func (r *countingReadTx) Objects(ctx context.Context, ids []uint64) ([]catalog.ObjectRow, error) {
+	r.db.objLookups.Add(int64(len(ids)))
+	return r.ReadTx.Objects(ctx, ids)
+}
+
+// Cold-start first catalog load must not transfer sealed generation_blocks or
+// sealed block objects; they load on demand per generation when actually read.
+func TestFollower_ColdStartSkipsSealedBlockCatalogReads(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.setPhase(lifecycle.PhaseSteadyState)
+	for range 3 {
+		r.commitHot(2, false)
+		r.fold(1)
+		r.commitHot(2, false)
+		r.fold(1)
+		r.seal()
+	}
+
+	counted := &countingReadDB{DB: r.db}
+	f, err := follower.New(follower.Config{
+		DB:              counted,
+		Blob:            r.blob,
+		ArchiveID:       testArchiveID,
+		ReadConcurrency: 4,
+	})
+	require.NoError(t, err)
+	ctx := t.Context()
+	require.NoError(t, f.Refresh(ctx))
+
+	// 3 sealed segments x 2 blocks = 6 sealed block objects, plus 3 footers.
+	// Cold start must read 0 generation_blocks and only the 3 footer objects.
+	require.Zero(t, counted.genBlockCalls.Load(), "cold start must not query generation_blocks")
+	require.Equal(t, int64(3), counted.objLookups.Load(), "cold start must look up only footer objects, not sealed block objects")
+
+	// Reading both blocks of segment 0 triggers exactly 1 GenerationBlocks read
+	// and caches all block objects of segment 0.
+	var seg0Refs []catalog.BlockRef
+	for ref := range f.Snapshot().RefsFrom(catalog.Main, 1) {
+		if ref.Segment == 0 {
+			seg0Refs = append(seg0Refs, ref)
+		}
+	}
+	require.Len(t, seg0Refs, 2)
+	for _, ref := range seg0Refs {
+		evs, err := catalog.DecodeRef(ctx, f, ref)
+		require.NoError(t, err)
+		require.Len(t, evs, 2)
+	}
+	require.Equal(t, int64(1), counted.genBlockCalls.Load(), "segment 0 blocks load once on demand")
+
+	// GenerationParts on segment 0 hits the same cache without another DB read.
+	parts, ok, err := f.GenerationParts(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, parts.Blocks, 2)
+	require.Equal(t, int64(1), counted.genBlockCalls.Load())
 }

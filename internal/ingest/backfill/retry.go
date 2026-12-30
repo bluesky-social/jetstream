@@ -358,7 +358,7 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 		return nil
 	}); err != nil {
 		// No workers have started, so a failed optional read costs only this pass.
-		temporary := errors.Is(err, metastore.ErrScanUnavailable) || errors.Is(err, context.DeadlineExceeded)
+		temporary := metastore.IsTemporaryReadError(err) || errors.Is(err, context.DeadlineExceeded)
 		if r.cfg.ScanStore == nil || !temporary {
 			return err
 		}
@@ -410,7 +410,15 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 	return nil
 }
 
+const (
+	retryIndexFetchBatch = 1000
+	retryIndexWriteBatch = 5000
+)
+
 func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	clock := r.cfg.now
 	if clock == nil {
 		clock = time.Now
@@ -434,6 +442,142 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 	if scanStore == nil {
 		scanStore = r.cfg.Store
 	}
+
+	// Steady-state failed-repo passes use the O(failed) retry/failed/<did>
+	// index once present, avoiding a 45M-row full scan of repo/*. Legacy
+	// archives without the readiness marker run one full repo/* scan, backfill
+	// retry/failed/* and the marker, and use the index on every pass after.
+	if !r.cfg.pendingPass && r.cfg.eligibleStatus == nil {
+		_, gerr := scanStore.Get(ctx, []byte(failedRetryIndexReadyKey))
+		switch {
+		case gerr == nil:
+			return r.scanDueIndexed(ctx, scanStore, now, &rows, yield)
+		case errors.Is(gerr, metastore.ErrNotFound):
+			return r.scanDueFull(ctx, scanStore, now, &rows, true, yield)
+		default:
+			return fmt.Errorf("backfill: retry: read failed retry index marker: %w", gerr)
+		}
+	}
+	return r.scanDueFull(ctx, scanStore, now, &rows, false, yield)
+}
+
+func candidateFromRepoStatus(did atmos.DID, rs *RepoStatus) retryCandidate {
+	// Routing uses PDS; parking/concurrency attribution prefers rs.Host,
+	// which a fallback failure updates to the actually-responding host
+	// (for direct rows they are the same bucket, so this is a no-op).
+	pds := rs.PDS
+	host := rs.Host
+	if host == "" {
+		host = pds
+	}
+	if host == "" {
+		host = failedRepoRetryUnknownHost
+	}
+	return retryCandidate{DID: did, Host: host, PDS: pds, Retry: rs.Backfill.RetryCount}
+}
+
+func (r *retryRunner) scanDueIndexed(
+	ctx context.Context,
+	scanStore metastore.Store,
+	now time.Time,
+	rows *int,
+	yield func(retryCandidate) error,
+) error {
+	prefix := []byte(failedRetryKeyPrefix)
+	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
+	if err != nil {
+		return fmt.Errorf("backfill: retry: open failed retry index iter: %w", err)
+	}
+	defer func() { _ = it.Close() }()
+
+	var (
+		batchDIDs []atmos.DID
+		batchKeys [][]byte
+		stale     []atmos.DID
+	)
+	flush := func() error {
+		if len(batchDIDs) == 0 {
+			return nil
+		}
+		vals, err := scanStore.GetMany(ctx, batchKeys)
+		if err != nil {
+			return fmt.Errorf("backfill: retry: get indexed repo statuses: %w", err)
+		}
+		for i, did := range batchDIDs {
+			*rows++
+			if vals[i] == nil {
+				stale = append(stale, did)
+				continue
+			}
+			rs, err := decodeRepoStatus(vals[i])
+			if err != nil {
+				return err
+			}
+			if rs.Backfill.Status != StatusFailed {
+				stale = append(stale, did)
+				continue
+			}
+			if !rs.Active {
+				continue
+			}
+			if !rs.Backfill.NextAttemptAt.IsZero() && rs.Backfill.NextAttemptAt.After(now) {
+				continue
+			}
+			if err := yield(candidateFromRepoStatus(did, rs)); err != nil {
+				return err
+			}
+		}
+		batchDIDs = batchDIDs[:0]
+		batchKeys = batchKeys[:0]
+		return nil
+	}
+
+	for it.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rawKey := string(it.Key())
+		did, err := atmos.ParseDID(strings.TrimPrefix(rawKey, failedRetryKeyPrefix))
+		if err != nil {
+			return fmt.Errorf("backfill: retry: invalid failed retry key %q: %w", rawKey, err)
+		}
+		batchDIDs = append(batchDIDs, did)
+		batchKeys = append(batchKeys, repoKey(did))
+		if len(batchDIDs) >= retryIndexFetchBatch {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("backfill: retry: iter failed retry index: %w", err)
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if len(stale) > 0 && r.store != nil {
+		for len(stale) > 0 {
+			k := min(len(stale), retryIndexFetchBatch)
+			if err := r.store.pruneStaleFailedRetryKeys(ctx, stale[:k]); err != nil {
+				if errors.Is(err, metastore.ErrReadOnly) {
+					break
+				}
+				return err
+			}
+			stale = stale[k:]
+		}
+	}
+	return nil
+}
+
+func (r *retryRunner) scanDueFull(
+	ctx context.Context,
+	scanStore metastore.Store,
+	now time.Time,
+	rows *int,
+	backfillIndex bool,
+	yield func(retryCandidate) error,
+) error {
 	prefix := []byte(repoKeyPrefix)
 	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
 	if err != nil {
@@ -441,49 +585,72 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 	}
 	defer func() { _ = it.Close() }()
 
+	eligibleStatus := r.cfg.eligibleStatus
+	if eligibleStatus == nil {
+		eligibleStatus = isRetryEligibleStatus
+	}
+	var allFailed []atmos.DID
 	for it.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rows++
+		*rows++
 		val := it.Value()
 		rs, err := decodeRepoStatus(val)
 		if err != nil {
 			return err
 		}
-		eligibleStatus := r.cfg.eligibleStatus
-		if eligibleStatus == nil {
-			eligibleStatus = isRetryEligibleStatus
-		}
-		if !eligibleStatus(rs.Backfill.Status) || !rs.Active {
-			continue
-		}
-		// The pending pass is the only pass pending rows get, so a deferral
-		// an earlier pass left on one must not hide it.
-		if !r.cfg.pendingPass && !rs.Backfill.NextAttemptAt.IsZero() && rs.Backfill.NextAttemptAt.After(now) {
+		needDID := backfillIndex && rs.Backfill.Status == StatusFailed
+		eligible := eligibleStatus(rs.Backfill.Status) && rs.Active &&
+			(r.cfg.pendingPass || rs.Backfill.NextAttemptAt.IsZero() || !rs.Backfill.NextAttemptAt.After(now))
+		if !needDID && !eligible {
 			continue
 		}
 		did, err := atmos.ParseDID(strings.TrimPrefix(string(it.Key()), repoKeyPrefix))
 		if err != nil {
 			return fmt.Errorf("backfill: retry: invalid repo key %q: %w", string(it.Key()), err)
 		}
-		// Routing uses PDS; parking/concurrency attribution prefers rs.Host,
-		// which a fallback failure updates to the actually-responding host
-		// (for direct rows they are the same bucket, so this is a no-op).
-		pds := rs.PDS
-		host := rs.Host
-		if host == "" {
-			host = pds
+		if needDID {
+			allFailed = append(allFailed, did)
 		}
-		if host == "" {
-			host = failedRepoRetryUnknownHost
+		if !eligible {
+			continue
 		}
-		if err := yield(retryCandidate{DID: did, Host: host, PDS: pds, Retry: rs.Backfill.RetryCount}); err != nil {
+		if err := yield(candidateFromRepoStatus(did, rs)); err != nil {
 			return err
 		}
 	}
 	if err := it.Err(); err != nil {
 		return fmt.Errorf("backfill: retry: iter repo: %w", err)
+	}
+	if backfillIndex && r.cfg.Store != nil {
+		if err := writeBackfilledFailedRetryIndex(ctx, r.cfg.Store, allFailed); err != nil {
+			if !errors.Is(err, metastore.ErrReadOnly) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func writeBackfilledFailedRetryIndex(ctx context.Context, store metastore.Store, dids []atmos.DID) error {
+	for len(dids) > retryIndexWriteBatch {
+		b := store.NewBatch()
+		for _, did := range dids[:retryIndexWriteBatch] {
+			b.Set(failedRetryKey(did), failedRetryIndexValue)
+		}
+		if err := b.Commit(ctx); err != nil {
+			return fmt.Errorf("backfill: retry: backfill failed retry index: %w", err)
+		}
+		dids = dids[retryIndexWriteBatch:]
+	}
+	b := store.NewBatch()
+	for _, did := range dids {
+		b.Set(failedRetryKey(did), failedRetryIndexValue)
+	}
+	b.Set([]byte(failedRetryIndexReadyKey), failedRetryIndexValue)
+	if err := b.Commit(ctx); err != nil {
+		return fmt.Errorf("backfill: retry: commit failed retry index marker: %w", err)
 	}
 	return nil
 }

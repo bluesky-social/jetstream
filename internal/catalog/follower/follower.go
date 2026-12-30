@@ -81,6 +81,9 @@ type Follower struct {
 
 	cur  atomic.Pointer[mirror]
 	flog atomic.Pointer[ingest.FollowerLog]
+	// genBlocks caches sealed generations' block->object mappings and
+	// ObjectRows on demand so cold startup does not transfer O(archive) rows.
+	genBlocks *genBlockCache
 	// footersLoaded is set once the manifest holds every sealed segment of
 	// the first steady-state mirror.
 	footersLoaded atomic.Bool
@@ -119,7 +122,10 @@ type fatalError struct{ err error }
 func (e *fatalError) Error() string { return e.err.Error() }
 func (e *fatalError) Unwrap() error { return e.err }
 
-func isFatal(err error) bool {
+// IsFatal reports whether err is a non-retryable follower error (catalog
+// corruption or a foreign archive_id). Transient database or object-store
+// failures return false.
+func IsFatal(err error) bool {
 	var fe *fatalError
 	if errors.As(err, &fe) {
 		return true
@@ -127,6 +133,8 @@ func isFatal(err error) bool {
 	_, corrupt := catalog.IsCorruption(err)
 	return corrupt
 }
+
+func isFatal(err error) bool { return IsFatal(err) }
 
 // New validates cfg and returns a Follower. Call Run to start it.
 func New(cfg Config) (*Follower, error) {
@@ -158,13 +166,14 @@ func New(cfg Config) (*Follower, error) {
 		cfg.ServeBlob = cfg.Blob
 	}
 	f := &Follower{
-		cfg:      cfg,
-		log:      cfg.Logger.With(slog.String("component", "catalog_follower")),
-		tickMu:   make(chan struct{}, 1),
-		doorbell: make(chan struct{}, 1),
-		feedMu:   make(chan struct{}, 1),
-		feedBell: make(chan struct{}, 1),
-		failed:   make(chan struct{}),
+		cfg:       cfg,
+		log:       cfg.Logger.With(slog.String("component", "catalog_follower")),
+		genBlocks: newGenBlockCache(maxGenBlockCache),
+		tickMu:    make(chan struct{}, 1),
+		doorbell:  make(chan struct{}, 1),
+		feedMu:    make(chan struct{}, 1),
+		feedBell:  make(chan struct{}, 1),
+		failed:    make(chan struct{}),
 	}
 	rd, err := f.reader(f, cfg.ServeBlob)
 	if err != nil {

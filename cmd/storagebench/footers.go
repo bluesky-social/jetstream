@@ -177,10 +177,10 @@ func runFooters(ctx context.Context, cmd *cli.Command) error {
 	}
 	fmt.Printf("sealed in %s\n", time.Since(start).Round(time.Second))
 
-	// The pod start: a fresh pool, cache, and follower, measured from the
-	// first catalog read to readiness.
+	// The pod start: a fresh pool (over --probe-pg-url when set), cache, and
+	// follower, measured from the first catalog read to readiness.
 	p := newPod()
-	db, err := b.openStore(ctx, cmd, nil)
+	db, err := b.openProbeStore(ctx, cmd, nil)
 	if err != nil {
 		return err
 	}
@@ -220,8 +220,8 @@ func runFooters(ctx context.Context, cmd *cli.Command) error {
 	sealed := len(f.Snapshot().Segments(catalog.Main)) - 1
 	runtime.KeepAlive(f)
 
-	// A leader's session start also checks the cheap invariants over one
-	// whole-catalog read (maintainer.Rebuild), which is O(archive).
+	// A leader's session start checks active/hot invariants (maintainer.Rebuild),
+	// which is O(active + hot).
 	checkStart := time.Now()
 	if err := checkCatalog(ctx, db); err != nil {
 		return err
@@ -243,18 +243,18 @@ func runFooters(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-// checkCatalog runs the leader's session-start invariant check.
+// checkCatalog runs the leader's session-start active/hot invariant check.
 func checkCatalog(ctx context.Context, db catalog.DB) error {
 	rtx, err := db.BeginRead(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rtx.Close(ctx) }()
-	snap, err := catalog.LoadSnapshot(ctx, rtx)
+	snap, err := catalog.LoadActiveSnapshot(ctx, rtx, 0)
 	if err != nil {
 		return err
 	}
-	return catalog.CheckInvariants(snap, catalog.InvariantOptions{Cheap: true})
+	return catalog.CheckInvariants(snap, catalog.InvariantOptions{ActiveOnly: true})
 }
 
 // buildSegment encodes one segment's blocks, keeps what the catalog rows
