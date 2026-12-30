@@ -351,6 +351,36 @@ func TestSessionSettings(t *testing.T) {
 	}
 }
 
+// Read transactions and MetaScan apply ReadStatementTimeout transaction-locally
+// without changing the pool connection's 10s write statement_timeout.
+func TestReadStatementTimeoutDoesNotLeakToPool(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	_, u := pgtest.Open(t, nil)
+	s, err := pgstore.Open(ctx, pgstore.Config{
+		URL:                  u,
+		MaxConns:             1,
+		ReadStatementTimeout: 45 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+
+	rtx, err := s.BeginRead(ctx)
+	require.NoError(t, err)
+	_, err = rtx.Archive(ctx)
+	require.NoError(t, err)
+	require.NoError(t, rtx.Close(ctx))
+
+	// MetaScan runs in a single-round-trip READ ONLY batch and leaves the
+	// connection's session timeout intact.
+	_, err = s.MetaScan(ctx, nil, nil, 10)
+	require.NoError(t, err)
+
+	var got string
+	require.NoError(t, s.Pool().QueryRow(ctx, "SHOW statement_timeout").Scan(&got))
+	require.Equal(t, "10s", got)
+}
+
 // The listener survives its connection dying.
 func TestListenReconnects(t *testing.T) {
 	t.Parallel()

@@ -521,6 +521,10 @@ func storageFlags() []cli.Flag {
 			Name: "pg-max-conns", Category: cat, Usage: "PostgreSQL connection pool size",
 			Sources: cli.EnvVars("JETSTREAM_PG_MAX_CONNS"), Value: def.PG.MaxConns,
 		},
+		&cli.DurationFlag{
+			Name: "pg-read-statement-timeout", Category: cat, Usage: "PostgreSQL statement_timeout for read-only catalog snapshots and metadata scans",
+			Sources: cli.EnvVars("JETSTREAM_PG_READ_STATEMENT_TIMEOUT"), Value: def.PG.ReadStatementTimeout,
+		},
 		&cli.StringFlag{
 			Name: "s3-endpoint", Category: cat, Usage: "S3 endpoint URL; empty uses the AWS default. Credentials come from the AWS SDK default chain (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, web identity, instance metadata)",
 			Sources: cli.EnvVars("JETSTREAM_S3_ENDPOINT"),
@@ -639,8 +643,9 @@ func storageConfigFromCommand(cmd *cli.Command) (jetstreamd.StorageConfig, strin
 	cfg := jetstreamd.StorageConfig{
 		Mode: jetstreamd.StorageMode(cmd.String("storage")),
 		PG: jetstreamd.PGConfig{
-			URL:      cmd.String("pg-url"),
-			MaxConns: cmd.Int("pg-max-conns"),
+			URL:                  cmd.String("pg-url"),
+			MaxConns:             cmd.Int("pg-max-conns"),
+			ReadStatementTimeout: cmd.Duration("pg-read-statement-timeout"),
 		},
 		S3: jetstreamd.S3Config{
 			Endpoint:          cmd.String("s3-endpoint"),

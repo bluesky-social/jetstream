@@ -167,7 +167,12 @@ func checkMemoryBudgets(limit int64, budgets []memoryBudget) error {
 
 // openBackend connects to the PostgreSQL and S3 that cfg names.
 func openBackend(ctx context.Context, cfg StorageConfig, pgMetrics *pgstore.Metrics, s3Metrics *s3.Metrics) (*StorageBackend, error) {
-	pg, err := pgstore.Open(ctx, pgstore.Config{URL: cfg.PG.URL, MaxConns: int32(cfg.PG.MaxConns), Metrics: pgMetrics})
+	pg, err := pgstore.Open(ctx, pgstore.Config{
+		URL:                  cfg.PG.URL,
+		MaxConns:             int32(cfg.PG.MaxConns),
+		ReadStatementTimeout: cfg.PG.ReadStatementTimeout,
+		Metrics:              pgMetrics,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}

@@ -44,6 +44,17 @@ func (s *Store) BeginRead(ctx context.Context) (catalog.ReadTx, error) {
 		span.End()
 		return nil, fmt.Errorf("pgstore: begin read: %w", err)
 	}
+	if s.readTimeout > 0 {
+		var ignored string
+		if err := ptx.QueryRow(ctx, `SELECT set_config('statement_timeout', $1, true)`, durationParam(s.readTimeout)).Scan(&ignored); err != nil {
+			_ = ptx.Rollback(context.WithoutCancel(ctx))
+			s.metrics.observe(txKindRead, start, true)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "read_timeout")
+			span.End()
+			return nil, fmt.Errorf("pgstore: set read statement_timeout: %w", err)
+		}
+	}
 	return &readTx{tx: ptx, metrics: s.metrics, limits: s.readLimits, span: span, start: start}, nil
 }
 
@@ -144,7 +155,7 @@ func collectGenerations(rows pgx.Rows) ([]catalog.GenerationRow, error) {
 // readStatementGenerations bounds both Generations and GenerationBlocks.
 const (
 	readStatementObjects     = 100_000
-	readStatementGenerations = 256
+	readStatementGenerations = 128
 )
 
 // readLimits is the per-statement ID caps a read transaction uses; tests

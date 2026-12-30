@@ -100,6 +100,7 @@ func TestServeOptionsFromCLI_StorageEnv(t *testing.T) {
 		"JETSTREAM_STORAGE":                       "disaggregated",
 		"JETSTREAM_PG_URL":                        secretPGURL,
 		"JETSTREAM_PG_MAX_CONNS":                  "7",
+		"JETSTREAM_PG_READ_STATEMENT_TIMEOUT":     "45s",
 		"JETSTREAM_S3_ENDPOINT":                   "http://127.0.0.1:18333",
 		"JETSTREAM_S3_REGION":                     "us-east-1",
 		"JETSTREAM_S3_BUCKET":                     "jetstream",
@@ -136,7 +137,7 @@ func TestServeOptionsFromCLI_StorageEnv(t *testing.T) {
 	require.Empty(t, opts.DataDir, "disaggregated mode must not inherit --data-dir's default")
 	require.Equal(t, jetstreamd.StorageConfig{
 		Mode: jetstreamd.StorageDisaggregated,
-		PG:   jetstreamd.PGConfig{URL: secretPGURL, MaxConns: 7},
+		PG:   jetstreamd.PGConfig{URL: secretPGURL, MaxConns: 7, ReadStatementTimeout: 45 * time.Second},
 		S3: jetstreamd.S3Config{
 			Endpoint: "http://127.0.0.1:18333", Region: "us-east-1", Bucket: "jetstream", Prefix: "pfx/",
 			PathStyle: true, UploadConcurrency: 3, ReadConcurrency: 5, RetryTimeout: 11 * time.Second, ReadRetryTimeout: 12 * time.Second,

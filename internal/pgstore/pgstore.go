@@ -30,10 +30,14 @@ import (
 
 // Session settings for every connection (design §9.1: transactions stay
 // short). A leader transaction that trips one fails, which ends the session.
+// Bulk read-only transactions (BeginRead) and keyset metadata scans (MetaScan)
+// override statement_timeout transaction-locally with ReadStatementTimeout so
+// archive loads and wide scans do not share the short-write ceiling.
 const (
-	statementTimeout       = 10 * time.Second
-	lockTimeout            = 5 * time.Second
-	idleInTxSessionTimeout = 30 * time.Second
+	statementTimeout            = 10 * time.Second
+	DefaultReadStatementTimeout = 30 * time.Second
+	lockTimeout                 = 5 * time.Second
+	idleInTxSessionTimeout      = 30 * time.Second
 )
 
 // DefaultMaxConns is JETSTREAM_PG_MAX_CONNS's default (design §18). A leader
@@ -66,13 +70,18 @@ type Config struct {
 	URL string
 	// MaxConns caps the pool. Zero means DefaultMaxConns.
 	MaxConns int32
+	// ReadStatementTimeout is the per-transaction statement_timeout applied
+	// locally to read-only catalog snapshots (BeginRead) and MetaScan pages.
+	// Zero means DefaultReadStatementTimeout.
+	ReadStatementTimeout time.Duration
 	// Metrics may be nil.
 	Metrics *Metrics
 }
 
 // String describes the config with the password redacted.
 func (c Config) String() string {
-	return fmt.Sprintf("pgstore.Config{URL:%q MaxConns:%d}", RedactURL(c.URL), c.MaxConns)
+	return fmt.Sprintf("pgstore.Config{URL:%q MaxConns:%d ReadStatementTimeout:%s}",
+		RedactURL(c.URL), c.MaxConns, c.ReadStatementTimeout)
 }
 
 // GoString redacts %#v the same way.
@@ -86,6 +95,8 @@ type Store struct {
 	pool    *pgxpool.Pool
 	connCfg *pgx.ConnConfig // for the dedicated LISTEN connection
 	metrics *Metrics
+	// readTimeout is the local statement_timeout for BeginRead and MetaScan.
+	readTimeout time.Duration
 	// readLimits caps the IDs per statement in read transactions.
 	readLimits readLimits
 }
@@ -113,7 +124,13 @@ func ParseConfig(url string) (*pgxpool.Config, error) {
 }
 
 func durationParam(d time.Duration) string {
-	return fmt.Sprintf("%dms", d.Milliseconds())
+	ms := d.Milliseconds()
+	// PostgreSQL treats statement_timeout = 0ms as disabled; never let a
+	// sub-millisecond positive duration turn off a timeout.
+	if d > 0 && ms == 0 {
+		ms = 1
+	}
+	return fmt.Sprintf("%dms", ms)
 }
 
 // Open connects and pings. It does not check the schema: call CheckVersions.
@@ -131,8 +148,18 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("pgstore: connect: %w", err)
 	}
+	readTimeout := cfg.ReadStatementTimeout
+	if readTimeout <= 0 {
+		readTimeout = DefaultReadStatementTimeout
+	}
 	cfg.Metrics.watchPool(pool)
-	return &Store{pool: pool, connCfg: pcfg.ConnConfig.Copy(), metrics: cfg.Metrics, readLimits: defaultReadLimits}, nil
+	return &Store{
+		pool:        pool,
+		connCfg:     pcfg.ConnConfig.Copy(),
+		metrics:     cfg.Metrics,
+		readTimeout: readTimeout,
+		readLimits:  defaultReadLimits,
+	}, nil
 }
 
 // tunePool applies the pool tuning above. maxConns <= 0 means
