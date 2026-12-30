@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/metastore"
 	"github.com/bluesky-social/jetstream/internal/metastore/pebblestore"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos"
@@ -25,6 +26,8 @@ import (
 	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/gt"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,9 +154,153 @@ func TestRetryRunner_ScanDueRejectsCorruptRows(t *testing.T) {
 	s := newTestStore(t)
 	require.NoError(t, s.db.Set(context.Background(), repoKey("did:plc:corrupt"), []byte("not json")))
 
-	r := &retryRunner{cfg: RetryConfig{Store: s.db}}
-	err := r.scanDue(context.Background(), time.Now(), func(retryCandidate) error { return nil })
-	require.ErrorContains(t, err, "decode RepoStatus")
+	r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: s.db, Logger: slog.Default(), now: time.Now}}
+	require.ErrorContains(t, r.runPass(t.Context()), "decode RepoStatus")
+}
+
+type failingScanStore struct {
+	metastore.Store
+	calls chan struct{}
+	err   error
+}
+
+func (s *failingScanStore) NewIter(context.Context, []byte, []byte) (metastore.Iterator, error) {
+	s.calls <- struct{}{}
+	return nil, s.err
+}
+
+type failingScanIterator struct {
+	metastore.Iterator
+	err error
+}
+
+func (it *failingScanIterator) Err() error { return it.err }
+
+type failingIteratorScanStore struct {
+	metastore.Store
+	err error
+}
+
+func (s *failingIteratorScanStore) NewIter(ctx context.Context, lower, upper []byte) (metastore.Iterator, error) {
+	it, err := s.Store.NewIter(ctx, lower, upper)
+	if err != nil {
+		return nil, err
+	}
+	return &failingScanIterator{Iterator: it, err: s.err}, nil
+}
+
+func TestRetryPass_CanceledQueryDiscardsPartialCandidates(t *testing.T) {
+	t.Parallel()
+	st := newTestStore(t)
+	require.NoError(t, st.putRepoStatus("did:plc:due", &RepoStatus{Active: true, Backfill: RepoBackfillStatus{Status: StatusFailed}}))
+	m := NewMetrics(prometheus.NewRegistry())
+	r := &retryRunner{cfg: RetryConfig{
+		Store: st.db, ScanStore: &failingIteratorScanStore{Store: st.db, err: metastore.ErrScanUnavailable},
+		Logger: slog.Default(), Metrics: m, now: time.Now,
+	}}
+	require.NoError(t, r.runPass(t.Context()))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.RetryScanFailures))
+	require.Zero(t, testutil.ToFloat64(m.RetryCandidates))
+	require.Zero(t, testutil.ToFloat64(m.RetryAttempts))
+	require.Zero(t, testutil.ToFloat64(m.RetryScanLastSuccess))
+	require.Equal(t, 1, testutil.CollectAndCount(m.RetryScanRows))
+}
+
+func TestRetryScan_ShutdownDoesNotRecordFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m := NewMetrics(prometheus.NewRegistry())
+	r := &retryRunner{cfg: RetryConfig{Metrics: m, ScanStore: &failingScanStore{calls: make(chan struct{}, 1), err: ctx.Err()}}}
+	require.ErrorIs(t, r.scanDue(ctx, time.Now(), nil), context.Canceled)
+	require.Zero(t, testutil.CollectAndCount(m.RetryScanDuration))
+	require.Zero(t, testutil.CollectAndCount(m.RetryScanRows))
+}
+
+func TestRunFailedRepoRetry_RetriesScanTimeouts(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 2), err: context.DeadlineExceeded}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunFailedRepoRetry(ctx, RetryConfig{
+			Store: st, ScanStore: scanStore, Writer: writer,
+			HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Millisecond,
+		})
+	}()
+
+	for range 2 {
+		select {
+		case <-scanStore.calls:
+		case err := <-done:
+			t.Fatalf("retry loop exited after a scan timeout: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("retry loop did not retry the timed-out scan")
+		}
+	}
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestRunFailedRepoRetry_PrimaryStoreTimeoutIsFatal(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	bs := newSeededStore(t, st, nil)
+	primaryStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: context.DeadlineExceeded}
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: primaryStore, BackfillStore: bs, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestRunFailedRepoRetry_PropagatesUnexpectedScanErrors(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	scanFailure := errors.New("local store failed")
+	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: scanFailure}
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: st, ScanStore: scanStore, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, scanFailure)
+}
+
+func TestRunFailedRepoRetry_PropagatesUnexpectedIteratorErrors(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	iterFailure := errors.New("iterator failed")
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: st, ScanStore: &failingIteratorScanStore{Store: st, err: iterFailure}, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, iterFailure)
+}
+
+func TestRunPendingRepoRetryPass_UsesPrimaryStoreAndPropagatesTimeouts(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	bs := newSeededStore(t, st, nil)
+	primaryStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: context.DeadlineExceeded}
+
+	err := RunPendingRepoRetryPass(t.Context(), RetryConfig{
+		Store: primaryStore, ScanStore: st, BackfillStore: bs, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestRetryRunner_ScanDueSkipsLegacyPending(t *testing.T) {

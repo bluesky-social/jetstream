@@ -64,7 +64,12 @@ const (
 )
 
 type RetryConfig struct {
-	Store         metastore.Store
+	Store metastore.Store
+	// ScanStore is used only for the steady-state failed-repo candidate scan.
+	// In disaggregated mode it is a read-only store outside the leader session,
+	// so an optional maintenance scan cannot end a healthy writer session.
+	// Nil uses Store.
+	ScanStore     metastore.Store
 	Writer        *ingest.Writer
 	HTTPClient    *http.Client
 	RelayURL      string
@@ -200,6 +205,7 @@ func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
 func RunPendingRepoRetryPass(ctx context.Context, cfg RetryConfig) error {
 	cfg.eligibleStatus = func(st Status) bool { return st == StatusPending }
 	cfg.pendingPass = true
+	cfg.ScanStore = nil // Pending repos must be recovered before serving.
 	r, err := newRetryRunner(cfg)
 	if err != nil {
 		return err
@@ -347,12 +353,23 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 		return s
 	}
 	if err := r.scanDue(ctx, r.cfg.now(), func(cand retryCandidate) error {
-		r.cfg.Metrics.incRetryCandidates()
 		cand.Host, cand.PDS = intern(cand.Host), intern(cand.PDS)
 		cands = append(cands, cand)
 		return nil
 	}); err != nil {
-		return err
+		// No workers have started, so a failed optional read costs only this pass.
+		temporary := errors.Is(err, metastore.ErrScanUnavailable) || errors.Is(err, context.DeadlineExceeded)
+		if r.cfg.ScanStore == nil || !temporary {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.cfg.Logger.WarnContext(ctx, "failed repo retry scan failed; retrying next interval", "err", err)
+		return nil
+	}
+	if !r.cfg.pendingPass {
+		r.cfg.Metrics.addRetryCandidates(len(cands))
 	}
 	r.cfg.Logger.InfoContext(ctx, "failed repo retry pass collected candidates",
 		"candidates", len(cands),
@@ -393,9 +410,32 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 	return nil
 }
 
-func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) error {
+func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) (err error) {
+	clock := r.cfg.now
+	if clock == nil {
+		clock = time.Now
+	}
+	started := clock()
+	rows := 0
+	if !r.cfg.pendingPass {
+		defer func() {
+			if ctx.Err() != nil {
+				return
+			}
+			outcome := retryScanOutcomeSuccess
+			if err != nil {
+				outcome = retryScanOutcomeError
+				r.cfg.Metrics.incRetryScanFailures()
+			}
+			r.cfg.Metrics.observeRetryScan(outcome, clock().Sub(started), rows)
+		}()
+	}
+	scanStore := r.cfg.ScanStore
+	if scanStore == nil {
+		scanStore = r.cfg.Store
+	}
 	prefix := []byte(repoKeyPrefix)
-	it, err := r.cfg.Store.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
+	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
 	if err != nil {
 		return fmt.Errorf("backfill: retry: open repo iter: %w", err)
 	}
@@ -405,6 +445,7 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		rows++
 		val := it.Value()
 		rs, err := decodeRepoStatus(val)
 		if err != nil {
