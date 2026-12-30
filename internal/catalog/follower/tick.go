@@ -262,12 +262,20 @@ func (f *Follower) readTx(ctx context.Context, rtx catalog.ReadTx, old *mirror) 
 		if c.gens, err = rtx.Generations(ctx, genIDs); err != nil {
 			return nil, err
 		}
-		gbs, err := rtx.GenerationBlocks(ctx, genIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, gb := range gbs {
-			c.genBlocks[gb.GenerationID] = append(c.genBlocks[gb.GenerationID], gb)
+		// Full loads (pod cold start and phase transitions) skip reading all
+		// generation_blocks and sealed-block object rows: each generation's
+		// block list comes from its S3 footer, and its block->object rows load
+		// on demand when a reader actually fetches that segment. Incremental
+		// ticks carry only a handful of newly sealed generations, so loading
+		// them eagerly stays cheap.
+		if !c.full {
+			gbs, err := rtx.GenerationBlocks(ctx, genIDs)
+			if err != nil {
+				return nil, err
+			}
+			for _, gb := range gbs {
+				c.genBlocks[gb.GenerationID] = append(c.genBlocks[gb.GenerationID], gb)
+			}
 		}
 	}
 	if c.activeRows, err = rtx.ActiveBlocksSince(ctx, since); err != nil {
@@ -301,14 +309,20 @@ func (f *Follower) readTx(ctx context.Context, rtx catalog.ReadTx, old *mirror) 
 // just loaded, then the previous mirror's, then the catalog. It never waits
 // on the follower, which is mid-tick.
 type tickRows struct {
-	objects objIndex
-	db      protocol.DBRows
+	objects   objIndex
+	genBlocks *genBlockCache
+	db        protocol.DBRows
 }
 
 func (t tickRows) Object(ctx context.Context, id uint64, refresh bool) (catalog.ObjectRow, bool, error) {
 	if !refresh {
 		if r, ok := t.objects.get(id); ok {
 			return r, true, nil
+		}
+		if t.genBlocks != nil {
+			if r, ok := t.genBlocks.object(id); ok {
+				return r, true, nil
+			}
 		}
 	}
 	return t.db.Object(ctx, id, refresh)
@@ -325,7 +339,7 @@ type loadedGen struct {
 // rows cover c.
 func (f *Follower) build(ctx context.Context, old *mirror, c *changes, rd *protocol.Reader, objects objIndex) (*mirror, []loadedGen, error) {
 	loaded, err := gt.ConcurrentN(ctx, c.gens, f.cfg.ReadConcurrency, func(row catalog.GenerationRow) (loadedGen, error) {
-		return loadGeneration(ctx, rd, row, c.genBlocks[row.ID], objects)
+		return loadGeneration(ctx, rd, row, c.genBlocks[row.ID], !c.full, objects, f.genBlocks)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -364,9 +378,18 @@ func (f *Follower) build(ctx context.Context, old *mirror, c *changes, rd *proto
 	return m, loaded, nil
 }
 
-// loadGeneration fetches row's footer and checks that the header, footer,
-// and generation_blocks describe one segment file.
-func loadGeneration(ctx context.Context, rd *protocol.Reader, row catalog.GenerationRow, gbs []catalog.GenerationBlockRow, objects objIndex) (loadedGen, error) {
+// loadGeneration fetches row's footer and checks that the header and footer
+// describe one segment file. When hasGenBlocks is true (incremental tick), it
+// also validates generation_blocks against the footer and seeds cache.
+func loadGeneration(
+	ctx context.Context,
+	rd *protocol.Reader,
+	row catalog.GenerationRow,
+	gbs []catalog.GenerationBlockRow,
+	hasGenBlocks bool,
+	objects objIndex,
+	cache *genBlockCache,
+) (loadedGen, error) {
 	bad := func(format string, args ...any) error {
 		return catalog.Corruptf(catalog.SourceGeneration, "%s segment %d generation %d: %s",
 			row.Namespace, row.Segment, row.ID, fmt.Sprintf(format, args...))
@@ -388,9 +411,20 @@ func loadGeneration(ctx context.Context, rd *protocol.Reader, row catalog.Genera
 	blocks := slices.Clone(r.Blocks())
 	_ = r.Close()
 
-	if len(blocks) != len(gbs) || uint64(hdr.BlockCount) != uint64(len(gbs)) {
-		return loadedGen{}, bad("footer lists %d blocks, header %d, generation_blocks %d", len(blocks), hdr.BlockCount, len(gbs))
+	if uint64(hdr.BlockCount) != uint64(len(blocks)) {
+		return loadedGen{}, bad("footer lists %d blocks, header %d", len(blocks), hdr.BlockCount)
 	}
+	off := uint64(segment.ReservedHeaderBytes)
+	for i, b := range blocks {
+		if b.Offset != off {
+			return loadedGen{}, bad("block %d at offset %d, want %d", i, b.Offset, off)
+		}
+		off += 8 + uint64(b.CompressedSize)
+	}
+	if hdr.FooterOffset != off {
+		return loadedGen{}, bad("footer_offset %d, blocks end at %d", hdr.FooterOffset, off)
+	}
+
 	g := &generation{
 		id:        row.ID,
 		ns:        row.Namespace,
@@ -400,28 +434,15 @@ func loadGeneration(ctx context.Context, rd *protocol.Reader, row catalog.Genera
 		createdAt: row.CreatedAt,
 		footerID:  row.FooterObjectID,
 		footerLen: int64(len(footer)),
-		blockIDs:  make([]uint64, len(gbs)),
-		blockLens: make([]int64, len(gbs)),
 		blocks:    blocks,
 		size:      int64(hdr.FooterOffset) + int64(len(footer)),
 	}
-	off := uint64(segment.ReservedHeaderBytes)
-	for i, gb := range gbs {
-		if gb.Ordinal != i {
-			return loadedGen{}, bad("generation block %d has ordinal %d", i, gb.Ordinal)
+	if hasGenBlocks {
+		bd, err := validateGenBlocks(g, gbs, objects.get)
+		if err != nil {
+			return loadedGen{}, err
 		}
-		if blocks[i].Offset != off || int64(blocks[i].CompressedSize) != gb.CompressedLength {
-			return loadedGen{}, bad("block %d at offset %d with %d bytes; generation_blocks put it at %d with %d",
-				i, blocks[i].Offset, blocks[i].CompressedSize, off, gb.CompressedLength)
-		}
-		if o, ok := objects.get(gb.ObjectID); ok && o.Length != gb.CompressedLength {
-			return loadedGen{}, bad("block %d object %d is %d bytes, want %d", i, gb.ObjectID, o.Length, gb.CompressedLength)
-		}
-		g.blockIDs[i], g.blockLens[i] = gb.ObjectID, gb.CompressedLength
-		off += 8 + uint64(gb.CompressedLength)
-	}
-	if hdr.FooterOffset != off {
-		return loadedGen{}, bad("footer_offset %d, blocks end at %d", hdr.FooterOffset, off)
+		cache.put(g.id, bd)
 	}
 	return loadedGen{gen: g, footer: footer}, nil
 }

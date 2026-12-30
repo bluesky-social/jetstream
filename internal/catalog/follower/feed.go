@@ -105,11 +105,11 @@ func (f *Follower) feed(ctx context.Context) error {
 	start := f.cfg.Now()
 	// The mirror's own rows come first: a newer mirror may already have
 	// dropped the rows of hot batches it folded.
-	rd, err := f.reader(tickRows{objects: m.objects, db: protocol.DBRows{DB: f.cfg.DB}}, f.cfg.Blob)
+	rd, err := f.reader(tickRows{objects: m.objects, genBlocks: f.genBlocks, db: protocol.DBRows{DB: f.cfg.DB}}, f.cfg.Blob)
 	if err != nil {
 		return err
 	}
-	fetch := tickFetcher{rd: rd}
+	fetch := tickFetcher{f: f, m: m, rd: rd}
 	want, fed := from, 0
 	window := make([]catalog.BlockRef, 0, f.feedWindow())
 	flush := func() error {
@@ -225,14 +225,30 @@ func appendRef(out, events []segment.Event, ref catalog.BlockRef, want uint64, m
 // tickFetcher reads blocks through a reader whose rows cover a mirror that
 // may not be the current one, without the current mirror's generation
 // check: a generation compacted away since stays readable until GC.
-type tickFetcher struct{ rd *protocol.Reader }
+type tickFetcher struct {
+	f  *Follower
+	m  *mirror
+	rd *protocol.Reader
+}
 
 func (t tickFetcher) Fetch(ctx context.Context, ref catalog.BlockRef) ([]byte, error) {
 	switch loc := ref.Loc.(type) {
 	case catalog.InlineBlock:
 		return loc.Frame, nil
 	case catalog.ObjectBlock:
-		return t.rd.Get(ctx, loc.ObjectID)
+		objID := loc.ObjectID
+		if objID == 0 && ref.Generation != 0 {
+			g := t.m.gens[ref.Generation]
+			if g == nil || ref.Block < 0 || ref.Block >= len(g.blocks) {
+				return nil, fmt.Errorf("%w: %s segment %d generation %d block %d", catalog.ErrStaleRef, ref.Namespace, ref.Segment, ref.Generation, ref.Block)
+			}
+			bd, err := t.f.loadGenBlocks(ctx, g)
+			if err != nil {
+				return nil, err
+			}
+			objID = bd.blockIDs[ref.Block]
+		}
+		return t.rd.Get(ctx, objID)
 	default:
 		return nil, fmt.Errorf("follower: unsupported locator %T", ref.Loc)
 	}

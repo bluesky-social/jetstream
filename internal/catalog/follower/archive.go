@@ -2,6 +2,7 @@ package follower
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/bluesky-social/jetstream/internal/catalog"
@@ -84,35 +85,41 @@ func (f *Follower) SyncSeq(ctx context.Context, seq uint64) error {
 // sealed segment runs a synchronous tick first: the client may have learned
 // of the segment from a fresher pod.
 func (f *Follower) GenerationParts(ctx context.Context, idx uint64) (catalog.GenerationParts, bool, error) {
-	if p, ok := f.generationParts(idx); ok {
-		return p, true, nil
-	}
-	if m := f.cur.Load(); m != nil {
-		if last, ok := m.sealed[catalog.Main].Last(); ok && idx <= last.Index {
+	g, ok := f.sealedGeneration(idx)
+	if !ok {
+		if m := f.cur.Load(); m != nil {
+			if last, ok := m.sealed[catalog.Main].Last(); ok && idx <= last.Index {
+				return catalog.GenerationParts{}, false, nil
+			}
+		}
+		// Only the mirror: getSegment reads none of the log.
+		if err := f.refreshMirror(ctx); err != nil {
+			return catalog.GenerationParts{}, false, err
+		}
+		g, ok = f.sealedGeneration(idx)
+		if !ok {
 			return catalog.GenerationParts{}, false, nil
 		}
 	}
-	// Only the mirror: getSegment reads none of the log.
-	if err := f.refreshMirror(ctx); err != nil {
+	bd, err := f.loadGenBlocks(ctx, g)
+	if errors.Is(err, catalog.ErrStaleRef) {
+		// Generation was compacted/GC'd between taking the mirror and loading
+		// its block list; refresh once and retry on the replacement generation.
+		if rerr := f.refreshMirror(ctx); rerr != nil {
+			return catalog.GenerationParts{}, false, rerr
+		}
+		g, ok = f.sealedGeneration(idx)
+		if !ok {
+			return catalog.GenerationParts{}, false, nil
+		}
+		bd, err = f.loadGenBlocks(ctx, g)
+	}
+	if err != nil {
 		return catalog.GenerationParts{}, false, err
 	}
-	p, ok := f.generationParts(idx)
-	return p, ok, nil
-}
-
-func (f *Follower) generationParts(idx uint64) (catalog.GenerationParts, bool) {
-	m := f.cur.Load()
-	if m == nil {
-		return catalog.GenerationParts{}, false
-	}
-	v, ok := m.sealed[catalog.Main].Get(idx)
-	if !ok {
-		return catalog.GenerationParts{}, false
-	}
-	g := m.gens[v.Generation]
-	blocks := make([]catalog.ObjectPart, len(g.blockIDs))
-	for i, id := range g.blockIDs {
-		blocks[i] = catalog.ObjectPart{ID: id, Length: g.blockLens[i]}
+	blocks := make([]catalog.ObjectPart, len(bd.blockIDs))
+	for i, id := range bd.blockIDs {
+		blocks[i] = catalog.ObjectPart{ID: id, Length: bd.blockLens[i]}
 	}
 	return catalog.GenerationParts{
 		Generation: g.id,
@@ -120,7 +127,20 @@ func (f *Follower) generationParts(idx uint64) (catalog.GenerationParts, bool) {
 		CreatedAt:  g.createdAt,
 		Blocks:     blocks,
 		Footer:     catalog.ObjectPart{ID: g.footerID, Length: g.footerLen},
-	}, true
+	}, true, nil
+}
+
+func (f *Follower) sealedGeneration(idx uint64) (*generation, bool) {
+	m := f.cur.Load()
+	if m == nil {
+		return nil, false
+	}
+	v, ok := m.sealed[catalog.Main].Get(idx)
+	if !ok {
+		return nil, false
+	}
+	g, ok := m.gens[v.Generation]
+	return g, ok
 }
 
 // Objects returns the pod's object reader, which verifies and caches whole
@@ -162,7 +182,7 @@ func (f *Follower) SealedMetadata(v catalog.SegmentView) (*segment.Reader, error
 			MinSeq: b.MinSeq, MaxSeq: b.MaxSeq,
 			MinWitnessedUS: b.MinWitnessedAt, MaxWitnessedUS: b.MaxWitnessedAt,
 			Namespace: g.ns, Segment: g.idx, Block: i, Generation: g.id,
-			Loc: catalog.ObjectBlock{ObjectID: g.blockIDs[i]},
+			Loc: catalog.ObjectBlock{},
 		})
 	}, segment.ReaderOptions{Name: name})
 }

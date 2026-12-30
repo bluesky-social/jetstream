@@ -81,6 +81,9 @@ type Follower struct {
 
 	cur  atomic.Pointer[mirror]
 	flog atomic.Pointer[ingest.FollowerLog]
+	// genBlocks caches sealed generations' block->object mappings and
+	// ObjectRows on demand so cold startup does not transfer O(archive) rows.
+	genBlocks *genBlockCache
 	// footersLoaded is set once the manifest holds every sealed segment of
 	// the first steady-state mirror.
 	footersLoaded atomic.Bool
@@ -163,13 +166,14 @@ func New(cfg Config) (*Follower, error) {
 		cfg.ServeBlob = cfg.Blob
 	}
 	f := &Follower{
-		cfg:      cfg,
-		log:      cfg.Logger.With(slog.String("component", "catalog_follower")),
-		tickMu:   make(chan struct{}, 1),
-		doorbell: make(chan struct{}, 1),
-		feedMu:   make(chan struct{}, 1),
-		feedBell: make(chan struct{}, 1),
-		failed:   make(chan struct{}),
+		cfg:       cfg,
+		log:       cfg.Logger.With(slog.String("component", "catalog_follower")),
+		genBlocks: newGenBlockCache(maxGenBlockCache),
+		tickMu:    make(chan struct{}, 1),
+		doorbell:  make(chan struct{}, 1),
+		feedMu:    make(chan struct{}, 1),
+		feedBell:  make(chan struct{}, 1),
+		failed:    make(chan struct{}),
 	}
 	rd, err := f.reader(f, cfg.ServeBlob)
 	if err != nil {
