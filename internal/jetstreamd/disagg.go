@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	mathrand "math/rand/v2"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -373,8 +374,10 @@ func buildDisaggregated(ctx context.Context, opts Options, processLogger, logger
 
 	// First full load (design §15.2 step 3). In steady state it loads every
 	// footer into the manifest, so the budgets can be checked again with
-	// the manifest's real size.
-	if err := f.Refresh(ctx); err != nil {
+	// the manifest's real size. Transient DB/object-store errors retry with
+	// backoff instead of crashing the pod into CrashLoopBackOff; corruption
+	// and archive-ID mismatches remain fatal.
+	if err := firstCatalogLoad(ctx, f.Refresh, firstLoadRetryMin, firstLoadRetryMax, logger); err != nil {
 		return fail(fmt.Errorf("serve: first catalog load: %w", err))
 	}
 	if err := f.Ready(ctx); err == nil {
@@ -877,6 +880,60 @@ func (r *Runtime) runDisaggregated(gctx context.Context, g *errgroup.Group) {
 			Metrics:         r.leaderMetrics,
 		}, r.runLeaderSession)
 	}))
+}
+
+const (
+	firstLoadRetryMin = 500 * time.Millisecond
+	firstLoadRetryMax = 30 * time.Second
+)
+
+// firstCatalogLoad retries transient initial-load failures with bounded
+// exponential backoff and equal jitter so a temporary DB timeout during a
+// rollout does not put new pods into CrashLoopBackOff. Fatal follower errors
+// (corruption, archive mismatch) and caller cancellation stop immediately.
+func firstCatalogLoad(ctx context.Context, refresh func(context.Context) error, base, maxWait time.Duration, logger *slog.Logger) error {
+	var attempt int
+	for {
+		err := refresh(ctx)
+		if err == nil {
+			return nil
+		}
+		if follower.IsFatal(err) || ctx.Err() != nil {
+			return err
+		}
+		attempt++
+		wait := firstLoadBackoff(base, maxWait, attempt)
+		logger.Warn("first catalog load failed; retrying", "attempt", attempt, "retry_in", wait, "err", err)
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("%w (last error: %w)", ctx.Err(), err)
+		case <-t.C:
+		}
+	}
+}
+
+func firstLoadBackoff(base, ceiling time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = firstLoadRetryMin
+	}
+	if ceiling < base {
+		ceiling = base
+	}
+	d := base
+	for range max(attempt-1, 0) {
+		if d >= ceiling/2 {
+			d = ceiling
+			break
+		}
+		d *= 2
+	}
+	lo := d / 2
+	if span := d - lo; span > 0 {
+		return lo + time.Duration(mathrand.Int64N(int64(span)+1))
+	}
+	return d
 }
 
 // closeDisaggregated releases the backend once Run has drained, so no

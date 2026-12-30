@@ -119,7 +119,10 @@ type fatalError struct{ err error }
 func (e *fatalError) Error() string { return e.err.Error() }
 func (e *fatalError) Unwrap() error { return e.err }
 
-func isFatal(err error) bool {
+// IsFatal reports whether err is a non-retryable follower error (catalog
+// corruption or a foreign archive_id). Transient database or object-store
+// failures return false.
+func IsFatal(err error) bool {
 	var fe *fatalError
 	if errors.As(err, &fe) {
 		return true
@@ -127,6 +130,8 @@ func isFatal(err error) bool {
 	_, corrupt := catalog.IsCorruption(err)
 	return corrupt
 }
+
+func isFatal(err error) bool { return IsFatal(err) }
 
 // New validates cfg and returns a Follower. Call Run to start it.
 func New(cfg Config) (*Follower, error) {
