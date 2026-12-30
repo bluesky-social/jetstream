@@ -240,8 +240,8 @@ func (it *sessionIter) Close() error {
 
 type errIter struct{ err error }
 
-func (errIter) Next() bool     { return false }
-func (errIter) Key() []byte    { return nil }
-func (errIter) Value() []byte  { return nil }
-func (e errIter) Err() error   { return e.err }
-func (errIter) Close() error   { return nil }
+func (errIter) Next() bool    { return false }
+func (errIter) Key() []byte   { return nil }
+func (errIter) Value() []byte { return nil }
+func (e errIter) Err() error  { return e.err }
+func (errIter) Close() error  { return nil }

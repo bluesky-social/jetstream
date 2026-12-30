@@ -157,10 +157,11 @@ func (s *scriptedFaultStore) NewIter(ctx context.Context, lower, upper []byte) (
 		midErr = s.nextErrs[s.openIdx]
 	}
 	s.openIdx++
+	out := inner
 	if midErr != nil {
-		return &failingAfterNIter{Iterator: inner, limit: 1, err: midErr}, nil
+		out = &failingAfterNIter{Iterator: inner, limit: 1, err: midErr}
 	}
-	return inner, nil
+	return out, nil
 }
 
 // TestSessionStore_RefinementProperty checks sessionStore Get, GetMany, and
