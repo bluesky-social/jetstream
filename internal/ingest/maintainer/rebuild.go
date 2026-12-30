@@ -119,30 +119,27 @@ func (m *Maintainer) rebuild(ctx context.Context, cfg RebuildConfig) (*ingest.Op
 	return open, nil
 }
 
-// loadHot checks the cheap catalog invariants and reads every hot batch with
-// its inline frame, from one snapshot.
+// loadHot checks the active/hot catalog invariants and reads every hot batch
+// with its inline frame, from one snapshot, without loading sealed generations
+// or sealed-only objects.
 func (m *Maintainer) loadHot(ctx context.Context, cfg RebuildConfig) ([]catalog.HotBatchRow, error) {
 	rtx, err := m.cfg.Session.DB().BeginRead(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("maintainer: rebuild: %w", err)
 	}
 	defer func() { _ = rtx.Close(ctx) }()
-	snap, err := catalog.LoadSnapshot(ctx, rtx)
+	snap, err := catalog.LoadActiveSnapshot(ctx, rtx, 0)
 	if err != nil {
-		return nil, fmt.Errorf("maintainer: rebuild: load snapshot: %w", err)
+		return nil, fmt.Errorf("maintainer: rebuild: load active snapshot: %w", err)
 	}
 	if err := catalog.CheckInvariants(snap, catalog.InvariantOptions{
 		MaxEventsPerBlock: m.maxEvents,
 		RelayCursor:       cfg.RelayCursor,
-		Cheap:             true,
+		ActiveOnly:        true,
 	}); err != nil {
 		return nil, err
 	}
-	rows, err := rtx.HotBatches(ctx, 0)
-	if err != nil {
-		return nil, fmt.Errorf("maintainer: rebuild: read hot batches: %w", err)
-	}
-	return rows, nil
+	return snap.HotBatches, nil
 }
 
 // decodeHot decodes every row, fetching pointer batches ReadConcurrency at a
