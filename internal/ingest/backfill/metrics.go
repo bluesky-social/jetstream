@@ -13,6 +13,12 @@ import (
 const metricsNamespace = "jetstream"
 const metricsSubsystem = "backfill"
 
+const (
+	retryScanOutcomeSuccess = "success"
+	retryScanOutcomeTimeout = "timeout"
+	retryScanOutcomeError   = "error"
+)
+
 // Metrics owns the prometheus counters for the backfill engine.
 // A nil *Metrics is a valid zero-value: every method is a no-op,
 // which lets tests skip metric registration entirely.
@@ -36,6 +42,9 @@ type Metrics struct {
 	ForcedCheckpointFlushes  prometheus.Counter
 	RetryPasses              prometheus.Counter
 	RetryScanFailures        prometheus.Counter
+	RetryScanDuration        *prometheus.HistogramVec
+	RetryScanRows            *prometheus.HistogramVec
+	RetryScanLastSuccess     prometheus.Gauge
 	RetryCandidates          prometheus.Counter
 	RetryAttempts            prometheus.Counter
 	RetrySucceeded           prometheus.Counter
@@ -147,7 +156,24 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		RetryScanFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name: "failed_repo_retry_scan_failures_total",
-			Help: "Number of steady-state failed-repo candidate scans that failed and will retry next interval.",
+			Help: "Number of steady-state failed-repo candidate scans that timed out and will retry next interval.",
+		}),
+		RetryScanDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
+			Name:    "failed_repo_retry_scan_duration_seconds",
+			Help:    "Wall-clock duration of steady-state failed-repo candidate scans by bounded outcome.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 4, 12),
+		}, []string{"outcome"}),
+		RetryScanRows: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
+			Name:    "failed_repo_retry_scan_rows",
+			Help:    "Metadata rows examined by each steady-state failed-repo candidate scan, including partial failed scans.",
+			Buckets: prometheus.ExponentialBuckets(10_000, 2, 14),
+		}, []string{"outcome"}),
+		RetryScanLastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
+			Name: "failed_repo_retry_scan_last_success_timestamp_seconds",
+			Help: "Unix timestamp of the last successful steady-state failed-repo candidate scan.",
 		}),
 		RetryCandidates: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
@@ -245,7 +271,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.CompletionQueued, m.CompletionQueueDepth, m.CompletionDurableBatches,
 		m.CompletionDurableRepos, m.CompletionStageErrors,
 		m.CompletionQueueWait, m.ForcedCheckpointFlushes,
-		m.RetryPasses, m.RetryScanFailures, m.RetryCandidates, m.RetryAttempts,
+		m.RetryPasses, m.RetryScanFailures, m.RetryScanDuration,
+		m.RetryScanRows, m.RetryScanLastSuccess, m.RetryCandidates, m.RetryAttempts,
 		m.RetrySucceeded, m.RetryFailed, m.RetrySkippedHostParked,
 		m.RetryRequeued, m.RetryHostsAbandoned, m.RetryQueueRemaining,
 		m.HostsTotal, m.HostEnumeratedRepos, m.HostAttempts,
@@ -455,6 +482,17 @@ func (m *Metrics) incRetryPasses() {
 func (m *Metrics) incRetryScanFailures() {
 	if m != nil {
 		m.RetryScanFailures.Inc()
+	}
+}
+
+func (m *Metrics) observeRetryScan(outcome string, duration time.Duration, rows int) {
+	if m == nil {
+		return
+	}
+	m.RetryScanDuration.WithLabelValues(outcome).Observe(duration.Seconds())
+	m.RetryScanRows.WithLabelValues(outcome).Observe(float64(rows))
+	if outcome == retryScanOutcomeSuccess {
+		m.RetryScanLastSuccess.SetToCurrentTime()
 	}
 }
 

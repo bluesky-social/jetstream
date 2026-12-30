@@ -185,12 +185,11 @@ func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
 				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 					return nil
 				}
-				var scanErr *retryScanError
-				if !errors.As(err, &scanErr) {
+				if !isRetryScanTimeout(err) {
 					return err
 				}
 				r.cfg.Metrics.incRetryScanFailures()
-				r.cfg.Logger.WarnContext(ctx, "failed repo retry scan failed; retrying next interval", "err", err)
+				r.cfg.Logger.WarnContext(ctx, "failed repo retry scan timed out; retrying next interval", "err", err)
 			}
 			timer.Reset(r.cfg.Interval)
 		}
@@ -265,9 +264,6 @@ func RunPendingRepoRetryPass(ctx context.Context, cfg RetryConfig) error {
 func newRetryRunner(cfg RetryConfig) (*retryRunner, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("backfill: retry: Store is required")
-	}
-	if cfg.ScanStore == nil {
-		cfg.ScanStore = cfg.Store
 	}
 	if cfg.Writer == nil {
 		return nil, fmt.Errorf("backfill: retry: Writer is required")
@@ -413,15 +409,52 @@ type retryScanError struct {
 func (e *retryScanError) Error() string { return e.err.Error() }
 func (e *retryScanError) Unwrap() error { return e.err }
 
-func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) error {
-	scanStore := r.cfg.ScanStore
-	if scanStore == nil {
-		scanStore = r.cfg.Store
+func isRetryScanTimeout(err error) bool {
+	var scanErr *retryScanError
+	if !errors.As(err, &scanErr) {
+		return false
+	}
+	if errors.Is(scanErr, context.DeadlineExceeded) {
+		return true
+	}
+	var sqlErr interface{ SQLState() string }
+	return errors.As(scanErr, &sqlErr) && sqlErr.SQLState() == "57014" &&
+		strings.Contains(strings.ToLower(scanErr.Error()), "statement timeout")
+}
+
+func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) (err error) {
+	clock := r.cfg.now
+	if clock == nil {
+		clock = time.Now
+	}
+	started := clock()
+	rows := 0
+	if !r.cfg.pendingPass {
+		defer func() {
+			outcome := retryScanOutcomeSuccess
+			if err != nil {
+				outcome = retryScanOutcomeError
+				if isRetryScanTimeout(err) {
+					outcome = retryScanOutcomeTimeout
+				}
+			}
+			r.cfg.Metrics.observeRetryScan(outcome, clock().Sub(started), rows)
+		}()
+	}
+	scanStore := r.cfg.Store
+	retryable := false
+	if r.cfg.ScanStore != nil && !r.cfg.pendingPass {
+		scanStore = r.cfg.ScanStore
+		retryable = true
 	}
 	prefix := []byte(repoKeyPrefix)
 	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
 	if err != nil {
-		return &retryScanError{err: fmt.Errorf("backfill: retry: open repo iter: %w", err)}
+		err = fmt.Errorf("backfill: retry: open repo iter: %w", err)
+		if retryable {
+			return &retryScanError{err: err}
+		}
+		return err
 	}
 	defer func() { _ = it.Close() }()
 
@@ -429,6 +462,7 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		rows++
 		val := it.Value()
 		rs, err := decodeRepoStatus(val)
 		if err != nil {
@@ -466,7 +500,11 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 		}
 	}
 	if err := it.Err(); err != nil {
-		return &retryScanError{err: fmt.Errorf("backfill: retry: iter repo: %w", err)}
+		err = fmt.Errorf("backfill: retry: iter repo: %w", err)
+		if retryable {
+			return &retryScanError{err: err}
+		}
+		return err
 	}
 	return nil
 }

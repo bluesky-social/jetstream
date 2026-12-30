@@ -170,12 +170,58 @@ func (s *failingScanStore) NewIter(context.Context, []byte, []byte) (metastore.I
 	return nil, s.err
 }
 
-func TestRunFailedRepoRetry_RetriesScanFailures(t *testing.T) {
+type failingScanIterator struct {
+	err error
+}
+
+func (*failingScanIterator) Next() bool    { return false }
+func (*failingScanIterator) Key() []byte   { return nil }
+func (*failingScanIterator) Value() []byte { return nil }
+func (it *failingScanIterator) Err() error { return it.err }
+func (*failingScanIterator) Close() error  { return nil }
+
+type failingIteratorScanStore struct {
+	metastore.Store
+	err error
+}
+
+func (s *failingIteratorScanStore) NewIter(context.Context, []byte, []byte) (metastore.Iterator, error) {
+	return &failingScanIterator{err: s.err}, nil
+}
+
+type scanSQLStateError struct {
+	code    string
+	message string
+}
+
+func (e *scanSQLStateError) Error() string    { return e.message }
+func (e *scanSQLStateError) SQLState() string { return e.code }
+
+func TestIsRetryScanTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "deadline", err: &retryScanError{err: context.DeadlineExceeded}, want: true},
+		{name: "postgres statement timeout", err: &retryScanError{err: &scanSQLStateError{code: "57014", message: "canceling statement due to statement timeout"}}, want: true},
+		{name: "postgres user cancel", err: &retryScanError{err: &scanSQLStateError{code: "57014", message: "canceling statement due to user request"}}},
+		{name: "timeout-shaped generic error", err: &retryScanError{err: errors.New("scan timed out")}},
+		{name: "non-scan deadline", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, isRetryScanTimeout(tc.err))
+		})
+	}
+}
+
+func TestRunFailedRepoRetry_RetriesScanTimeouts(t *testing.T) {
 	t.Parallel()
 	st, writer, _ := newRetryTestWriter(t)
 	_ = newSeededStore(t, st, nil)
-	scanFailure := errors.New("scan timed out")
-	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 2), err: scanFailure}
+	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 2), err: context.DeadlineExceeded}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -191,13 +237,74 @@ func TestRunFailedRepoRetry_RetriesScanFailures(t *testing.T) {
 		select {
 		case <-scanStore.calls:
 		case err := <-done:
-			t.Fatalf("retry loop exited after a scan failure: %v", err)
+			t.Fatalf("retry loop exited after a scan timeout: %v", err)
 		case <-time.After(time.Second):
-			t.Fatal("retry loop did not retry the failed scan")
+			t.Fatal("retry loop did not retry the timed-out scan")
 		}
 	}
 	cancel()
 	require.NoError(t, <-done)
+}
+
+func TestRunFailedRepoRetry_PrimaryStoreTimeoutIsFatal(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	bs := newSeededStore(t, st, nil)
+	primaryStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: context.DeadlineExceeded}
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: primaryStore, BackfillStore: bs, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	var scanErr *retryScanError
+	require.NotErrorAs(t, err, &scanErr)
+}
+
+func TestRunFailedRepoRetry_PropagatesUnexpectedScanErrors(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	scanFailure := errors.New("local store failed")
+	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: scanFailure}
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: st, ScanStore: scanStore, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, scanFailure)
+}
+
+func TestRunFailedRepoRetry_PropagatesUnexpectedIteratorErrors(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	iterFailure := errors.New("iterator failed")
+
+	err := RunFailedRepoRetry(t.Context(), RetryConfig{
+		Store: st, ScanStore: &failingIteratorScanStore{Store: st, err: iterFailure}, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
+	})
+	require.ErrorIs(t, err, iterFailure)
+}
+
+func TestRunPendingRepoRetryPass_UsesPrimaryStoreAndPropagatesTimeouts(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	bs := newSeededStore(t, st, nil)
+	primaryStore := &failingScanStore{Store: st, calls: make(chan struct{}, 1), err: context.DeadlineExceeded}
+
+	err := RunPendingRepoRetryPass(t.Context(), RetryConfig{
+		Store: primaryStore, ScanStore: st, BackfillStore: bs, Writer: writer,
+		HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	var scanErr *retryScanError
+	require.NotErrorAs(t, err, &scanErr)
 }
 
 func TestRetryRunner_ScanDueSkipsLegacyPending(t *testing.T) {
