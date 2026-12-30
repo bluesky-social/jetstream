@@ -75,6 +75,11 @@ type genCacheEntry struct {
 	data  *genBlockData
 }
 
+func genEntryOf(el *list.Element) *genCacheEntry {
+	e, _ := el.Value.(*genCacheEntry)
+	return e
+}
+
 type genLoadCall struct {
 	done chan struct{}
 	data *genBlockData
@@ -117,7 +122,7 @@ func (c *genBlockCache) get(genID uint64) (*genBlockData, bool) {
 		return nil, false
 	}
 	c.ll.MoveToFront(el)
-	return el.Value.(*genCacheEntry).data, true
+	return genEntryOf(el).data, true
 }
 
 func (c *genBlockCache) object(id uint64) (catalog.ObjectRow, bool) {
@@ -135,9 +140,9 @@ func (c *genBlockCache) put(genID uint64, data *genBlockData) {
 
 func (c *genBlockCache) putLocked(genID uint64, data *genBlockData) {
 	if el, ok := c.entries[genID]; ok {
-		old := el.Value.(*genCacheEntry).data
-		c.decObjectsLocked(old)
-		el.Value.(*genCacheEntry).data = data
+		e := genEntryOf(el)
+		c.decObjectsLocked(e.data)
+		e.data = data
 		c.incObjectsLocked(data)
 		c.ll.MoveToFront(el)
 		return
@@ -148,7 +153,7 @@ func (c *genBlockCache) putLocked(genID uint64, data *genBlockData) {
 	for c.ll.Len() > c.maxGens {
 		back := c.ll.Back()
 		c.ll.Remove(back)
-		ev := back.Value.(*genCacheEntry)
+		ev := genEntryOf(back)
 		delete(c.entries, ev.genID)
 		c.decObjectsLocked(ev.data)
 	}
@@ -181,7 +186,7 @@ func (c *genBlockCache) getOrLoad(ctx context.Context, genID uint64, load func(c
 		c.mu.Lock()
 		if el, ok := c.entries[genID]; ok {
 			c.ll.MoveToFront(el)
-			data := el.Value.(*genCacheEntry).data
+			data := genEntryOf(el).data
 			c.mu.Unlock()
 			return data, nil
 		}
