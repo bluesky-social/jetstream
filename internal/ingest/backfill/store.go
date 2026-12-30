@@ -206,7 +206,19 @@ func (s *Store) SeedCounts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return SaveCounts(s.db, counts)
+	if err := SaveCounts(s.db, counts); err != nil {
+		return err
+	}
+	// A brand-new empty store has no pre-existing repo/* rows, so every future
+	// StatusFailed row is indexed via stageFailedRetryIndex from day zero.
+	// Legacy stores with existing repo/* rows leave the marker unset so the
+	// first steady-state retry pass backfills retry/failed/* once.
+	if counts.Total == 0 {
+		if err := s.db.Set(ctx, []byte(failedRetryIndexReadyKey), failedRetryIndexValue); err != nil {
+			return fmt.Errorf("backfill: seed failed retry index marker: %w", err)
+		}
+	}
+	return nil
 }
 
 // loadCountsFrom reads backfill/counts for an incremental update through db,
@@ -387,7 +399,10 @@ func (s *Store) putRepoStatus(did atmos.DID, rs *RepoStatus) error {
 	if err != nil {
 		return err
 	}
-	if err := s.db.Set(context.Background(), repoKey(did), enc); err != nil {
+	batch := s.db.NewBatch()
+	batch.Set(repoKey(did), enc)
+	stageFailedRetryIndex(batch, did, StatusFailed, rs.Backfill.Status)
+	if err := batch.Commit(context.Background()); err != nil {
 		return fmt.Errorf("backfill: write repo/%s: %w", did, err)
 	}
 	return nil
@@ -475,6 +490,7 @@ func (s *Store) stageRepoStatusUpdate(
 	}
 
 	batch.Set(repoKey(did), enc)
+	stageFailedRetryIndex(batch, did, old, rs.Backfill.Status)
 	batch.Set([]byte(countsKey), countsEnc)
 	// A steady-state retry can re-attribute a DID to a different host than
 	// its prior terminal transition recorded (the relay can 302 to a
@@ -764,6 +780,7 @@ func (s *Store) stageCompletionsLocked(ctx context.Context, completions []queued
 			return nil, nil, err
 		}
 		local.Set(repoKey(c.did), enc)
+		stageFailedRetryIndex(local, c.did, old, StatusComplete)
 		repoCache[c.did] = stagedRepoStatus{status: rs, hadRow: true}
 		if rs.Host != "" {
 			hs := hostCache[rs.Host]
@@ -1280,6 +1297,7 @@ func stageDiscovered(view *metaView, batch metastore.Batch, host, bucket string,
 			return err
 		}
 		batch.Set(repoKey(entry.DID), enc)
+		stageFailedRetryIndex(batch, entry.DID, "", rs.Backfill.Status)
 		applyCountTransition(&counts, false, "", rs.Backfill.Status)
 		if hs != nil {
 			applyHostStatusTransition(hs, firstInHostBucket(false, "", bucket), rs.Active, "", rs.Backfill.Status)
@@ -1904,6 +1922,33 @@ func (s *Store) deferRetryAttempts(ctx context.Context, defers []retryDeferral) 
 					return err
 				}
 				batch.Set(repoKey(d.did), enc)
+			}
+			return nil
+		})
+}
+
+// pruneStaleFailedRetryKeys removes retry/failed/<did> entries whose
+// authoritative repo/<did> row is absent or no longer StatusFailed. Checking
+// under countsMu prevents racing with a concurrent transition back to
+// StatusFailed.
+func (s *Store) pruneStaleFailedRetryKeys(ctx context.Context, dids []atmos.DID) error {
+	if len(dids) == 0 {
+		return nil
+	}
+	keys := make([][]byte, len(dids))
+	for i, did := range dids {
+		keys[i] = repoKey(did)
+	}
+	return s.writeLocked(ctx, false, fmt.Sprintf("prune %d stale failed retry keys", len(dids)), keys,
+		func(view *metaView, batch metastore.Batch) error {
+			for _, did := range dids {
+				rs, err := readRepoStatusFrom(view, did)
+				if err != nil {
+					return err
+				}
+				if rs == nil || rs.Backfill.Status != StatusFailed {
+					batch.Delete(failedRetryKey(did))
+				}
 			}
 			return nil
 		})

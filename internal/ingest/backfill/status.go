@@ -13,8 +13,12 @@ import (
 // repoKeyPrefix is the metadata key prefix for per-DID rows. docs/README.md
 // §3.5 pins this layout so the on-disk format is stable across
 // replicas.
-const repoKeyPrefix = "repo/"
-const pdsHostKeyPrefix = "pdshost/"
+const (
+	repoKeyPrefix            = "repo/"
+	pdsHostKeyPrefix         = "pdshost/"
+	failedRetryKeyPrefix     = "retry/failed/"
+	failedRetryIndexReadyKey = "backfill/failed_retry_index_v1"
+)
 
 // repoKey returns the metadata key for a DID's RepoStatus row.
 func repoKey(did atmos.DID) []byte {
@@ -22,6 +26,26 @@ func repoKey(did atmos.DID) []byte {
 }
 
 func pdsHostKey(hostname string) []byte { return []byte(pdsHostKeyPrefix + hostname) }
+
+func failedRetryKey(did atmos.DID) []byte {
+	return []byte(failedRetryKeyPrefix + string(did))
+}
+
+// stageFailedRetryIndex keeps the retry/failed/<did> index synchronized with
+// repo/<did>'s Backfill.Status in the same atomic batch. Healthy transitions
+// (e.g. not_started -> complete) stage no index ops.
+// failedRetryIndexValue is the compact JSON value stored at retry/failed/<did>
+// (and backfill/failed_retry_index_v1). Valid JSON keeps the backfill keyspace
+// uniform for diagnostic and test scanners.
+var failedRetryIndexValue = []byte("1")
+
+func stageFailedRetryIndex(batch metastore.Batch, did atmos.DID, oldStatus, newStatus Status) {
+	if newStatus == StatusFailed {
+		batch.Set(failedRetryKey(did), failedRetryIndexValue)
+	} else if oldStatus == StatusFailed {
+		batch.Delete(failedRetryKey(did))
+	}
+}
 
 // PDSHost is the durable control-plane roster row for one listHosts entry.
 // RelayAccounts is only a relay-observed floor. ActualAccounts counts DIDs

@@ -23,6 +23,7 @@ import (
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos"
 	atmosbackfill "github.com/jcalabro/atmos/backfill"
+	atmosrepo "github.com/jcalabro/atmos/repo"
 	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/gt"
@@ -151,11 +152,125 @@ func TestRetryRunner_RoutesStampedReposDirectAndCachesClient(t *testing.T) {
 
 func TestRetryRunner_ScanDueRejectsCorruptRows(t *testing.T) {
 	t.Parallel()
-	s := newTestStore(t)
-	require.NoError(t, s.db.Set(context.Background(), repoKey("did:plc:corrupt"), []byte("not json")))
+	t.Run("indexed", func(t *testing.T) {
+		t.Parallel()
+		s := newTestStore(t)
+		require.NoError(t, s.db.Set(context.Background(), repoKey("did:plc:corrupt"), []byte("not json")))
+		require.NoError(t, s.db.Set(context.Background(), failedRetryKey("did:plc:corrupt"), failedRetryIndexValue))
 
-	r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: s.db, Logger: slog.Default(), now: time.Now}}
-	require.ErrorContains(t, r.runPass(t.Context()), "decode RepoStatus")
+		r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: s.db, Logger: slog.Default(), now: time.Now}}
+		require.ErrorContains(t, r.runPass(t.Context()), "decode RepoStatus")
+	})
+	t.Run("unindexed legacy fallback", func(t *testing.T) {
+		t.Parallel()
+		s := newTestStore(t)
+		require.NoError(t, s.db.Delete(context.Background(), []byte(failedRetryIndexReadyKey)))
+		require.NoError(t, s.db.Set(context.Background(), repoKey("did:plc:corrupt"), []byte("not json")))
+
+		r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: s.db, Logger: slog.Default(), now: time.Now}}
+		require.ErrorContains(t, r.runPass(t.Context()), "decode RepoStatus")
+		_, err := s.db.Get(context.Background(), []byte(failedRetryIndexReadyKey))
+		require.ErrorIs(t, err, metastore.ErrNotFound, "failed legacy scan must not mark index ready")
+	})
+}
+
+type recordingIterStore struct {
+	metastore.Store
+	prefixes []string
+}
+
+func (s *recordingIterStore) NewIter(ctx context.Context, lower, upper []byte) (metastore.Iterator, error) {
+	s.prefixes = append(s.prefixes, string(lower))
+	return s.Store.NewIter(ctx, lower, upper)
+}
+
+func TestRetryRunner_ScanDueUsesFailedRetryIndex(t *testing.T) {
+	t.Parallel()
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	for i := range 25 {
+		did := atmos.DID(fmt.Sprintf("did:plc:ok%03d", i))
+		require.NoError(t, s.onDiscover(t.Context(), "pds.example", atmossync.ListReposEntry{DID: did, Active: true}))
+		require.NoError(t, s.OnComplete(t.Context(), did, "pds.example", &atmosrepo.Commit{Rev: "rev1"}))
+	}
+	failed1 := atmos.DID("did:plc:failed001")
+	failed2 := atmos.DID("did:plc:failed002")
+	require.NoError(t, s.onDiscover(t.Context(), "pds.example", atmossync.ListReposEntry{DID: failed1, Active: true}))
+	require.NoError(t, s.OnFail(t.Context(), failed1, "pds.example", errors.New("boom"), 1))
+	require.NoError(t, s.OnDiscoverForRetry(t.Context(), "pds.example", []atmossync.ListReposEntry{{DID: failed2, Active: true}}))
+
+	rec := &recordingIterStore{Store: s.db}
+	r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: rec}, store: s}
+	var got []atmos.DID
+	require.NoError(t, r.scanDue(t.Context(), now, func(c retryCandidate) error {
+		got = append(got, c.DID)
+		return nil
+	}))
+	require.Equal(t, []string{failedRetryKeyPrefix}, rec.prefixes, "steady scan must read retry/failed/, never repo/")
+	require.Equal(t, []atmos.DID{failed1, failed2}, got)
+
+	// Completing failed1 removes it from retry/failed/; marking failed2 unavailable removes it too.
+	require.NoError(t, s.OnComplete(t.Context(), failed1, "pds.example", &atmosrepo.Commit{Rev: "rev2"}))
+	require.NoError(t, s.OnFail(t.Context(), failed2, "pds.example", &xrpc.Error{StatusCode: 400, Name: "RepoDeactivated"}, 1))
+	_, err := s.db.Get(t.Context(), failedRetryKey(failed1))
+	require.ErrorIs(t, err, metastore.ErrNotFound)
+	_, err = s.db.Get(t.Context(), failedRetryKey(failed2))
+	require.ErrorIs(t, err, metastore.ErrNotFound)
+}
+
+func TestRetryRunner_ScanDueBackfillsLegacyIndexAndPrunesStale(t *testing.T) {
+	t.Parallel()
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	// Simulate a legacy archive created before retry/failed/* existed.
+	require.NoError(t, s.db.Delete(t.Context(), []byte(failedRetryIndexReadyKey)))
+	legacyRows := map[atmos.DID]*RepoStatus{
+		"did:plc:due":      {Active: true, Host: "pds.example", Backfill: RepoBackfillStatus{Status: StatusFailed}},
+		"did:plc:future":   {Active: true, Host: "pds.example", Backfill: RepoBackfillStatus{Status: StatusFailed, NextAttemptAt: now.Add(time.Hour)}},
+		"did:plc:inactive": {Active: false, Host: "pds.example", Backfill: RepoBackfillStatus{Status: StatusFailed}},
+		"did:plc:complete": {Active: true, Host: "pds.example", Backfill: RepoBackfillStatus{Status: StatusComplete}},
+	}
+	for did, rs := range legacyRows {
+		enc, err := encodeRepoStatus(rs)
+		require.NoError(t, err)
+		require.NoError(t, s.db.Set(t.Context(), repoKey(did), enc))
+	}
+
+	rec := &recordingIterStore{Store: s.db}
+	r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: rec}, store: s}
+	var pass1 []atmos.DID
+	require.NoError(t, r.scanDue(t.Context(), now, func(c retryCandidate) error {
+		pass1 = append(pass1, c.DID)
+		return nil
+	}))
+	require.Equal(t, []atmos.DID{"did:plc:due"}, pass1)
+	require.Equal(t, []string{repoKeyPrefix}, rec.prefixes, "legacy first pass runs one full repo/* scan")
+
+	// Marker and all three StatusFailed rows (due, future, inactive) are now indexed.
+	_, err := s.db.Get(t.Context(), []byte(failedRetryIndexReadyKey))
+	require.NoError(t, err)
+	for _, did := range []atmos.DID{"did:plc:due", "did:plc:future", "did:plc:inactive"} {
+		_, err := s.db.Get(t.Context(), failedRetryKey(did))
+		require.NoError(t, err, "expected %s in failed retry index", did)
+	}
+	_, err = s.db.Get(t.Context(), failedRetryKey("did:plc:complete"))
+	require.ErrorIs(t, err, metastore.ErrNotFound)
+
+	// Plant a stale index key for did:plc:complete and verify pass 2 uses the
+	// index, ignores the stale key, and prunes it safely.
+	require.NoError(t, s.db.Set(t.Context(), failedRetryKey("did:plc:complete"), failedRetryIndexValue))
+	rec.prefixes = nil
+	var pass2 []atmos.DID
+	require.NoError(t, r.scanDue(t.Context(), now.Add(2*time.Hour), func(c retryCandidate) error {
+		pass2 = append(pass2, c.DID)
+		return nil
+	}))
+	require.Equal(t, []string{failedRetryKeyPrefix}, rec.prefixes, "subsequent passes use retry/failed/ index")
+	require.Equal(t, []atmos.DID{"did:plc:due", "did:plc:future"}, pass2)
+	_, err = s.db.Get(t.Context(), failedRetryKey("did:plc:complete"))
+	require.ErrorIs(t, err, metastore.ErrNotFound, "stale index key must be pruned")
 }
 
 type failingScanStore struct {
