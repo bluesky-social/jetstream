@@ -20,6 +20,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/storagefake"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jackc/pgx/v5"
+	"github.com/jcalabro/atmos/streaming"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -379,6 +380,98 @@ func TestReadStatementTimeoutDoesNotLeakToPool(t *testing.T) {
 	var got string
 	require.NoError(t, s.Pool().QueryRow(ctx, "SHOW statement_timeout").Scan(&got))
 	require.Equal(t, "10s", got)
+}
+
+// Renew and Release must not block on the archive row lock held by an
+// in-flight fenced write transaction, preventing false lease loss during slow
+// metadata/seal commits.
+func TestLeaseRenewAndReleaseWhileArchiveRowLocked(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := pgtest.Open(t, nil)
+
+	l1 := s.NewLease()
+	require.NoError(t, l1.Acquire(ctx, 2*time.Second))
+
+	// Hold archive (id=1) row lock with an open fenced write transaction.
+	tx := setMeta(t, s, l1.Epoch(), "k", "v")
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	// Renew succeeds promptly while archive is locked.
+	renewCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	require.NoError(t, l1.Renew(renewCtx, 5*time.Second))
+
+	// Another contender sees ErrLockHeld on leader_lease without waiting on archive.
+	l2 := s.NewLease()
+	acqCtx, acqCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer acqCancel()
+	require.ErrorIs(t, l2.Acquire(acqCtx, 5*time.Second), streaming.ErrLockHeld)
+
+	// Release also succeeds promptly without blocking on archive.
+	relCtx, relCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer relCancel()
+	require.NoError(t, l1.Release(relCtx))
+
+	// Commit the fenced write; afterwards l2 acquires cleanly with a higher epoch.
+	require.NoError(t, tx.Commit(ctx))
+	require.NoError(t, l2.Acquire(ctx, 5*time.Second))
+	require.Greater(t, l2.Epoch(), l1.Epoch())
+	// Renew once archive is free heals the archive mirror too.
+	require.NoError(t, l2.Renew(ctx, 5*time.Second))
+	var liveArchive bool
+	require.NoError(t, s.Pool().QueryRow(ctx,
+		`SELECT holder_id IS NOT NULL AND lease_expires_at > now() AND writer_epoch = $1 FROM archive WHERE id = 1`,
+		l2.Epoch()).Scan(&liveArchive))
+	require.True(t, liveArchive)
+}
+
+// Existing SchemaVersion=1 archives predating leader_lease upgrade in place
+// on the first Acquire without stealing an active lease held by an older
+// binary on archive.
+func TestLeaseUpgradesLegacyArchiveWithoutStealingOldHolder(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	_, u := pgtest.Open(t, nil)
+	s, err := pgstore.Open(ctx, pgstore.Config{URL: u})
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+
+	// Drop leader_lease and simulate an older binary holding archive directly.
+	_, err = s.Pool().Exec(ctx, `DROP TABLE leader_lease`)
+	require.NoError(t, err)
+	oldHolder := s.NewLease().Holder()
+	_, err = s.Pool().Exec(ctx,
+		`UPDATE archive SET writer_epoch = 5, holder_id = $1, lease_expires_at = now() + interval '1 minute' WHERE id = 1`,
+		oldHolder)
+	require.NoError(t, err)
+
+	// New binary creates leader_lease and respects the older binary's live lease.
+	l := s.NewLease()
+	require.ErrorIs(t, l.Acquire(ctx, 5*time.Second), streaming.ErrLockHeld)
+
+	// Even after the copied leader_lease row expires, an older binary that
+	// keeps renewing archive directly (same epoch, archive expiry > copy)
+	// must not have its lease stolen.
+	_, err = s.Pool().Exec(ctx, `UPDATE leader_lease SET lease_expires_at = now() - interval '1 second' WHERE id = 1`)
+	require.NoError(t, err)
+	_, err = s.Pool().Exec(ctx, `UPDATE archive SET lease_expires_at = now() + interval '2 minutes' WHERE id = 1`)
+	require.NoError(t, err)
+	require.ErrorIs(t, l.Acquire(ctx, 5*time.Second), streaming.ErrLockHeld)
+
+	// Once the older binary's lease expires on archive too, Acquire takes epoch 6.
+	_, err = s.Pool().Exec(ctx, `UPDATE archive SET lease_expires_at = now() - interval '1 second' WHERE id = 1`)
+	require.NoError(t, err)
+	require.NoError(t, l.Acquire(ctx, 5*time.Second))
+	require.Equal(t, uint64(6), l.Epoch())
+
+	// If an older binary later bumps archive.writer_epoch directly, Renew
+	// detects the takeover without blocking on archive and returns ErrNotHolder.
+	_, err = s.Pool().Exec(ctx,
+		`UPDATE archive SET writer_epoch = 7, holder_id = $1, lease_expires_at = now() + interval '1 minute' WHERE id = 1`,
+		oldHolder)
+	require.NoError(t, err)
+	require.ErrorIs(t, l.Renew(ctx, 5*time.Second), streaming.ErrNotHolder)
 }
 
 // The listener survives its connection dying.

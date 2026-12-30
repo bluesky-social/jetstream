@@ -113,7 +113,7 @@ func TestFencedOut(t *testing.T) {
 	require.NoError(t, old.Set(ctx, []byte("k"), []byte("old")))
 
 	// Take over: expire the old lease without waiting for it.
-	_, err := db.Pool().Exec(ctx, `UPDATE archive SET lease_expires_at = now()`)
+	_, err := db.Pool().Exec(ctx, `UPDATE leader_lease SET lease_expires_at = now(); UPDATE archive SET lease_expires_at = now()`)
 	require.NoError(t, err)
 	cur, _ := leaderStore(t, db, 0)
 	require.NoError(t, cur.Set(ctx, []byte("k"), []byte("new")))

@@ -99,6 +99,8 @@ type Store struct {
 	readTimeout time.Duration
 	// readLimits caps the IDs per statement in read transactions.
 	readLimits readLimits
+	// leaseReady records that the leader_lease table exists in this database.
+	leaseReady atomic.Bool
 }
 
 var (
