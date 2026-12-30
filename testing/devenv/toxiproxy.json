@@ -1,0 +1,20 @@
+[
+  {
+    "name": "postgres",
+    "listen": "0.0.0.0:15433",
+    "upstream": "postgres:5432",
+    "enabled": true
+  },
+  {
+    "name": "seaweedfs",
+    "listen": "0.0.0.0:18334",
+    "upstream": "seaweedfs:8333",
+    "enabled": true
+  },
+  {
+    "name": "minio",
+    "listen": "0.0.0.0:19002",
+    "upstream": "minio:9000",
+    "enabled": true
+  }
+]

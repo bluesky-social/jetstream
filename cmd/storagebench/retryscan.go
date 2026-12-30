@@ -95,10 +95,6 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 	if _, err := sess.InitNamespace(ctx, catalog.Main, nil); err != nil {
 		return err
 	}
-	meta := metapg.New(metapg.Config{DB: b.pg, Commit: func(ctx context.Context, ops []metastore.Op) error {
-		_, err := sess.CommitMeta(ctx, ops)
-		return err
-	}})
 	dbBefore, err := pgfixture.DatabaseBytes(ctx, b.pg)
 	if err != nil {
 		return err
@@ -109,16 +105,23 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 	now := time.Now().UTC()
 	var logical int64
 	loadStart := time.Now()
-	ops := make([]metastore.Op, 0, batch)
+	ops := make([]metastore.Op, 0, batch*2)
+	var failedLoaded int
 	for n := range repos {
-		v, err := json.Marshal(repoRow(rng, now, share))
+		did := didFor(uint64(n))
+		row := repoRow(rng, now, share)
+		v, err := json.Marshal(row)
 		if err != nil {
 			return err
 		}
-		k := []byte("repo/" + didFor(uint64(n)))
+		k := []byte("repo/" + did)
 		logical += int64(len(k) + len(v))
 		ops = append(ops, metastore.Op{Kind: metastore.OpSet, Key: k, Value: v})
-		if len(ops) == batch || n == repos-1 {
+		if row.Backfill.Status == backfill.StatusFailed {
+			failedLoaded++
+			ops = append(ops, metastore.Op{Kind: metastore.OpSet, Key: []byte("retry/failed/" + did), Value: []byte("1")})
+		}
+		if len(ops) >= batch || n == repos-1 {
 			if _, err := sess.CommitMeta(ctx, ops); err != nil {
 				return err
 			}
@@ -128,11 +131,24 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 			fmt.Printf("  %d/%d loaded, %s\n", n+1, repos, time.Since(loadStart).Round(time.Second))
 		}
 	}
+	if _, err := sess.CommitMeta(ctx, []metastore.Op{{Kind: metastore.OpSet, Key: []byte("backfill/failed_retry_index_v1"), Value: []byte("1")}}); err != nil {
+		return err
+	}
 	load := time.Since(loadStart)
 	dbAfter, err := pgfixture.DatabaseBytes(ctx, b.pg)
 	if err != nil {
 		return err
 	}
+
+	probeDB, err := b.openProbeStore(ctx, cmd, nil)
+	if err != nil {
+		return err
+	}
+	defer probeDB.Close()
+	probeMeta := metapg.New(metapg.Config{DB: probeDB, Commit: func(ctx context.Context, ops []metastore.Op) error {
+		_, err := sess.CommitMeta(ctx, ops)
+		return err
+	}})
 
 	rows := [][2]string{
 		{"repo rows", fmt.Sprint(repos)},
@@ -147,7 +163,14 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 		[2]string{"pop1 table bytes", gib(float64(dbAfter-dbBefore) * scale)},
 	)
 	for pass := range passes {
-		raw, seen, err := rawRepoScan(ctx, meta)
+		indexed, indexedSeen, err := indexedRetryScan(ctx, probeMeta)
+		if err != nil {
+			return err
+		}
+		if indexedSeen != failedLoaded {
+			return fmt.Errorf("indexed scan saw %d failed rows, loaded %d", indexedSeen, failedLoaded)
+		}
+		raw, seen, err := rawRepoScan(ctx, probeMeta)
 		if err != nil {
 			return err
 		}
@@ -155,7 +178,7 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 			return fmt.Errorf("raw scan saw %d rows, loaded %d", seen, repos)
 		}
 		start := time.Now()
-		counts, err := backfill.CountStatuses(meta)
+		counts, err := backfill.CountStatuses(probeMeta)
 		if err != nil {
 			return err
 		}
@@ -167,8 +190,9 @@ func runRetryScan(ctx context.Context, cmd *cli.Command) error {
 		}
 		p := fmt.Sprintf("pass %d ", pass+1)
 		rows = append(rows,
-			[2]string{p + "raw scan", scanString(raw, repos, scale)},
-			[2]string{p + "decode scan", scanString(decoded, repos, scale) + fmt.Sprintf(", %d failed", counts.Failed)},
+			[2]string{p + "indexed scan", scanString(indexed, failedLoaded, scale) + fmt.Sprintf(" (%d failed)", indexedSeen)},
+			[2]string{p + "raw full scan", scanString(raw, repos, scale)},
+			[2]string{p + "decode full scan", scanString(decoded, repos, scale) + fmt.Sprintf(", %d failed", counts.Failed)},
 		)
 	}
 	printKV(os.Stdout, rows)
@@ -196,6 +220,60 @@ func rawRepoScan(ctx context.Context, meta metastore.Store) (time.Duration, int,
 		return 0, 0, err
 	}
 	return time.Since(start), n, nil
+}
+
+// indexedRetryScan mirrors backfill.retryRunner.scanDueIndexed: iterate
+// retry/failed/* and fetch authoritative repo/<did> rows via batched GetMany.
+func indexedRetryScan(ctx context.Context, meta metastore.Store) (time.Duration, int, error) {
+	start := time.Now()
+	prefix := []byte("retry/failed/")
+	it, err := meta.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = it.Close() }()
+	const fetchBatch = 1000
+	keys := make([][]byte, 0, fetchBatch)
+	seen := 0
+	flush := func() error {
+		if len(keys) == 0 {
+			return nil
+		}
+		vals, err := meta.GetMany(ctx, keys)
+		if err != nil {
+			return err
+		}
+		for _, v := range vals {
+			if v == nil {
+				continue
+			}
+			var rs backfill.RepoStatus
+			if err := json.Unmarshal(v, &rs); err != nil {
+				return err
+			}
+			if rs.Backfill.Status == backfill.StatusFailed {
+				seen++
+			}
+		}
+		keys = keys[:0]
+		return nil
+	}
+	for it.Next() {
+		did := string(it.Key()[len(prefix):])
+		keys = append(keys, []byte("repo/"+did))
+		if len(keys) >= fetchBatch {
+			if err := flush(); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, 0, err
+	}
+	if err := flush(); err != nil {
+		return 0, 0, err
+	}
+	return time.Since(start), seen, nil
 }
 
 func scanString(d time.Duration, repos int, scale float64) string {
