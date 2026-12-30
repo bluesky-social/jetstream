@@ -54,6 +54,9 @@ func New(cfg Config) *Store {
 func (s *Store) Get(ctx context.Context, key []byte) ([]byte, error) {
 	v, ok, err := s.cfg.DB.MetaGet(ctx, key)
 	if err != nil {
+		if ctx.Err() == nil && temporaryScanError(err) {
+			return nil, fmt.Errorf("%w: %w", metastore.ErrReadUnavailable, err)
+		}
 		return nil, err
 	}
 	if !ok {
@@ -64,7 +67,11 @@ func (s *Store) Get(ctx context.Context, key []byte) ([]byte, error) {
 
 // GetMany implements metastore.Store in one query.
 func (s *Store) GetMany(ctx context.Context, keys [][]byte) ([][]byte, error) {
-	return s.cfg.DB.MetaGetMany(ctx, keys)
+	vals, err := s.cfg.DB.MetaGetMany(ctx, keys)
+	if err != nil && ctx.Err() == nil && temporaryScanError(err) {
+		return nil, fmt.Errorf("%w: %w", metastore.ErrReadUnavailable, err)
+	}
+	return vals, err
 }
 
 // NewBatch implements metastore.Store. The ops reach PostgreSQL through
@@ -137,7 +144,7 @@ type pageResult struct {
 
 func (it *iter) scan(lower []byte) ([]pgstore.MetaKV, error) {
 	page, err := it.s.cfg.DB.MetaScan(it.ctx, lower, it.upper, it.s.cfg.PageSize)
-	if err != nil && temporaryScanError(err) {
+	if err != nil && it.ctx.Err() == nil && temporaryScanError(err) {
 		return nil, fmt.Errorf("%w: %w", metastore.ErrScanUnavailable, err)
 	}
 	return page, err

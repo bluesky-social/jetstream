@@ -25,9 +25,20 @@ var ErrBatchCommitted = errors.New("metastore: batch already committed")
 // view of the PostgreSQL metadata table).
 var ErrReadOnly = errors.New("metastore: store is read-only")
 
+// ErrReadUnavailable marks a temporary point/batch read failure (statement
+// timeout, lock timeout, connection reset, or server restart) where retrying
+// the autocommit query is safe.
+var ErrReadUnavailable = errors.New("metastore: read unavailable")
+
 // ErrScanUnavailable marks a temporary read failure. Callers that can discard
 // partial results may retry the scan from the beginning.
 var ErrScanUnavailable = errors.New("metastore: scan unavailable")
+
+// IsTemporaryReadError reports whether err is a transient read availability
+// failure (ErrReadUnavailable or ErrScanUnavailable).
+func IsTemporaryReadError(err error) bool {
+	return errors.Is(err, ErrReadUnavailable) || errors.Is(err, ErrScanUnavailable)
+}
 
 // Store is a durable, ordered, bytewise-keyed metadata store.
 //
