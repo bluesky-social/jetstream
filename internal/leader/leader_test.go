@@ -687,3 +687,167 @@ func TestRun_MayAcquireGatesAcquire(t *testing.T) {
 		require.Equal(t, asked-1, int(testutil.ToFloat64(m.AcquireSkips)))
 	})
 }
+
+func TestRun_ConsecutiveRestartsBackOffAndResetAfterHealthySession(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := bubbleCtx(t)
+		defer cancel()
+		lk := &fakeLocker{}
+		rec := newRecorder(cancel, 8)
+		rec.next = func(n int) error {
+			switch n {
+			case 1, 2, 3, 4, 5:
+				// Rapid failures: build backoff up to the 4s cap.
+				return ErrRestartSession
+			case 6:
+				// Healthy session lasting at least RestartBackoffReset clears backoff.
+				time.Sleep(10 * time.Second)
+				return ErrRestartSession
+			case 7:
+				return ErrRestartSession
+			default:
+				return nil
+			}
+		}
+		cfg := Config{
+			Locker:              lk,
+			AcquireInterval:     500 * time.Millisecond,
+			RestartBackoffMax:   4 * time.Second,
+			RestartBackoffReset: 10 * time.Second,
+		}
+		require.NoError(t, Run(ctx, cfg, rec.session))
+
+		ends := rec.endsCopy()
+		require.Len(t, ends, 8)
+
+		gap := func(i int) time.Duration { return ends[i].started - ends[i-1].ended }
+		// 1st failure: exact AcquireInterval.
+		require.Equal(t, 500*time.Millisecond, gap(1))
+		// 2nd..5th failures: equal jitter in [d/2, d], capped at 4s.
+		require.GreaterOrEqual(t, gap(2), 500*time.Millisecond)
+		require.LessOrEqual(t, gap(2), 1*time.Second)
+		require.GreaterOrEqual(t, gap(3), 1*time.Second)
+		require.LessOrEqual(t, gap(3), 2*time.Second)
+		require.GreaterOrEqual(t, gap(4), 2*time.Second)
+		require.LessOrEqual(t, gap(4), 4*time.Second)
+		require.GreaterOrEqual(t, gap(5), 2*time.Second)
+		require.LessOrEqual(t, gap(5), 4*time.Second)
+		// Session 6 ran >= RestartBackoffReset, so failure after it resets to 1st-failure delay.
+		require.Equal(t, 500*time.Millisecond, gap(6))
+		// Session 7 failed immediately after that, so gap(7) is 2nd-failure backoff.
+		require.GreaterOrEqual(t, gap(7), 500*time.Millisecond)
+		require.LessOrEqual(t, gap(7), 1*time.Second)
+	})
+}
+
+func TestRun_ConsecutiveAcquireErrorsBackOff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := bubbleCtx(t)
+		defer cancel()
+		var times []time.Duration
+		t0 := time.Now()
+		lk := &fakeLocker{acquire: func(n int) error {
+			times = append(times, time.Since(t0))
+			switch n {
+			case 1, 2, 3, 4:
+				return errors.New("db unavailable")
+			case 5:
+				return streaming.ErrLockHeld // normal standby resets error backoff
+			case 6:
+				return errors.New("db blip")
+			default:
+				return nil
+			}
+		}}
+		rec := newRecorder(cancel, 1)
+		cfg := Config{
+			Locker:            lk,
+			AcquireInterval:   500 * time.Millisecond,
+			RestartBackoffMax: 4 * time.Second,
+		}
+		require.NoError(t, Run(ctx, cfg, rec.session))
+		require.Len(t, times, 7)
+
+		// Attempt 1->2: 1st error waits base (500ms).
+		require.Equal(t, 500*time.Millisecond, times[1]-times[0])
+		// Attempt 2->3: 2nd error waits [500ms, 1s].
+		require.GreaterOrEqual(t, times[2]-times[1], 500*time.Millisecond)
+		require.LessOrEqual(t, times[2]-times[1], 1*time.Second)
+		// Attempt 3->4: 3rd error waits [1s, 2s].
+		require.GreaterOrEqual(t, times[3]-times[2], 1*time.Second)
+		require.LessOrEqual(t, times[3]-times[2], 2*time.Second)
+		// Attempt 4->5: 4th error waits [2s, 4s].
+		require.GreaterOrEqual(t, times[4]-times[3], 2*time.Second)
+		require.LessOrEqual(t, times[4]-times[3], 4*time.Second)
+		// Attempt 5 was ErrLockHeld: waits base (500ms) and resets error backoff.
+		require.Equal(t, 500*time.Millisecond, times[5]-times[4])
+		// Attempt 6 is a fresh 1st error: waits base (500ms).
+		require.Equal(t, 500*time.Millisecond, times[6]-times[5])
+	})
+}
+
+func TestBackoffDelay_NoOverflowAndRespectsBounds(t *testing.T) {
+	t.Parallel()
+	base := 500 * time.Millisecond
+	ceiling := 30 * time.Second
+	for _, f := range []int{0, 1} {
+		require.Equal(t, base, backoffDelay(base, ceiling, f))
+	}
+	for _, f := range []int{2, 5, 10, 64, 1000} {
+		d := backoffDelay(base, ceiling, f)
+		require.GreaterOrEqual(t, d, base)
+		require.LessOrEqual(t, d, ceiling)
+	}
+	// ceiling <= base clamps to base.
+	require.Equal(t, base, backoffDelay(base, base/2, 5))
+}
+
+func TestRun_OtherLeaderHoldClearsRestartBackoffOnlyWhenSustained(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := bubbleCtx(t)
+		defer cancel()
+		lk := &fakeLocker{acquire: func(n int) error {
+			switch {
+			case n == 4:
+				// Brief 500ms hold by another node (hot-potato) must NOT clear backoff.
+				return streaming.ErrLockHeld
+			case n >= 6 && n <= 15:
+				// Sustained hold (>= 5s RestartBackoffReset) clears stale backoff.
+				return streaming.ErrLockHeld
+			default:
+				return nil
+			}
+		}}
+		rec := newRecorder(cancel, 6)
+		rec.next = func(n int) error {
+			if n <= 5 {
+				return ErrRestartSession
+			}
+			return nil
+		}
+		cfg := Config{
+			Locker:              lk,
+			AcquireInterval:     500 * time.Millisecond,
+			RestartBackoffMax:   8 * time.Second,
+			RestartBackoffReset: 5 * time.Second,
+		}
+		require.NoError(t, Run(ctx, cfg, rec.session))
+
+		ends := rec.endsCopy()
+		require.Len(t, ends, 6)
+		// Acquires: 1..3 (sessions 1..3), 4 (brief 500ms ErrLockHeld), 5 (session 4),
+		// 6..15 (sustained 5s ErrLockHeld), 16 (session 5), 17 (session 6).
+		// Session 4 saw only a 500ms hold, so failing it is failure #4:
+		// backoff [2s, 4s] plus the 5s sustained hold before session 5 = [7s, 9s].
+		gap4to5 := ends[4].started - ends[3].ended
+		require.GreaterOrEqual(t, gap4to5, 2*time.Second+5*time.Second)
+		require.LessOrEqual(t, gap4to5, 4*time.Second+5*time.Second)
+		// Session 5 started after a sustained 5s hold, so failures reset to 0:
+		// failing session 5 is failure #1, waiting exact AcquireInterval (500ms).
+		gap5to6 := ends[5].started - ends[4].ended
+		require.Equal(t, 500*time.Millisecond, gap5to6)
+	})
+}

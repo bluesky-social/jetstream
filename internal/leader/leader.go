@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jcalabro/atmos/streaming"
@@ -12,11 +13,13 @@ import (
 
 // Defaults match atmos's streaming lock loop (design §6.2).
 const (
-	DefaultLease           = 3 * time.Second
-	DefaultRenewInterval   = 1 * time.Second
-	DefaultAcquireInterval = 500 * time.Millisecond
-	DefaultReleaseTimeout  = 5 * time.Second
-	DefaultStandbyBackoff  = 10 * time.Second
+	DefaultLease               = 3 * time.Second
+	DefaultRenewInterval       = 1 * time.Second
+	DefaultAcquireInterval     = 500 * time.Millisecond
+	DefaultReleaseTimeout      = 5 * time.Second
+	DefaultStandbyBackoff      = 10 * time.Second
+	DefaultRestartBackoffMax   = 30 * time.Second
+	DefaultRestartBackoffReset = 30 * time.Second
 )
 
 // Locker is the writer lock. It is the atmos DistributedLocker contract plus
@@ -96,6 +99,14 @@ type Config struct {
 	ReleaseTimeout  time.Duration
 	// StandbyBackoff is the wait after a session returns ErrStandby.
 	StandbyBackoff time.Duration
+	// RestartBackoffMax caps the exponential backoff between consecutive
+	// failed sessions and consecutive acquire errors. Zero takes
+	// DefaultRestartBackoffMax.
+	RestartBackoffMax time.Duration
+	// RestartBackoffReset is how long a session must run before ending to
+	// clear the consecutive-restart backoff. Zero takes
+	// DefaultRestartBackoffReset.
+	RestartBackoffReset time.Duration
 
 	// MayAcquire, when set, is asked before every acquire attempt. While it
 	// reports false the loop does not try to take the lease, only waits
@@ -126,6 +137,15 @@ func (c Config) withDefaults() Config {
 	if c.StandbyBackoff <= 0 {
 		c.StandbyBackoff = DefaultStandbyBackoff
 	}
+	if c.RestartBackoffMax <= 0 {
+		c.RestartBackoffMax = DefaultRestartBackoffMax
+	}
+	if c.RestartBackoffMax < c.AcquireInterval {
+		c.RestartBackoffMax = c.AcquireInterval
+	}
+	if c.RestartBackoffReset <= 0 {
+		c.RestartBackoffReset = DefaultRestartBackoffReset
+	}
 	if c.Fatal == nil {
 		c.Fatal = DefaultFatal
 	}
@@ -147,21 +167,36 @@ func Run(ctx context.Context, cfg Config, session SessionFunc) error {
 		return errors.New("leader: nil SessionFunc")
 	}
 	cfg = cfg.withDefaults()
+	var failures int
 	for {
-		acquiredAt, ok := acquire(ctx, cfg)
+		acquiredAt, heldFor, ok := acquire(ctx, cfg)
 		if !ok {
 			return nil
 		}
-		next, err := runOnce(ctx, cfg, session, acquiredAt)
+		if heldFor >= cfg.RestartBackoffReset {
+			failures = 0
+		}
+		next, ran, err := runOnce(ctx, cfg, session, acquiredAt)
 		if err != nil {
 			return err
 		}
-		wait := cfg.AcquireInterval
+		var wait time.Duration
 		switch next {
 		case nextDone:
 			return nil
 		case nextStandby:
+			failures = 0
 			wait = cfg.StandbyBackoff
+		default:
+			if ran >= cfg.RestartBackoffReset {
+				failures = 0
+			}
+			failures++
+			wait = backoffDelay(cfg.AcquireInterval, cfg.RestartBackoffMax, failures)
+			if failures > 1 {
+				cfg.Logger.Warn("leader: backing off session restart",
+					"consecutive_failures", failures, "retry_in", wait)
+			}
 		}
 		if !sleep(ctx, wait) {
 			return nil
@@ -169,44 +204,89 @@ func Run(ctx context.Context, cfg Config, session SessionFunc) error {
 	}
 }
 
+// backoffDelay returns the wait after failures consecutive failures. The first
+// failure waits base so a single failover stays fast; subsequent failures
+// double up to ceiling with equal jitter in [max(base, d/2), d] to spread
+// contending pods out without exceeding ceiling.
+func backoffDelay(base, ceiling time.Duration, failures int) time.Duration {
+	if failures <= 1 || ceiling <= base {
+		return base
+	}
+	d := base
+	for range failures - 1 {
+		if d >= ceiling/2 {
+			d = ceiling
+			break
+		}
+		d *= 2
+	}
+	lo := max(base, d/2)
+	if span := d - lo; span > 0 {
+		return lo + time.Duration(rand.Int64N(int64(span)+1))
+	}
+	return lo
+}
+
 // acquire polls the lock until it is held and returns the start time of the
-// winning attempt, a lower bound on when the lease began. It reports false
-// when ctx is cancelled first.
-func acquire(ctx context.Context, cfg Config) (time.Time, bool) {
+// winning attempt (a lower bound on when the lease began) and how long the
+// lock was continuously observed held by another node before this acquire
+// succeeded. It reports false when ctx is cancelled first.
+func acquire(ctx context.Context, cfg Config) (time.Time, time.Duration, bool) {
+	var (
+		errs      int
+		heldSince time.Time
+	)
 	for {
 		if ctx.Err() != nil {
-			return time.Time{}, false
+			return time.Time{}, 0, false
 		}
 		if cfg.MayAcquire != nil && !cfg.MayAcquire(ctx) {
+			errs = 0
+			heldSince = time.Time{}
 			cfg.Metrics.acquireSkipped()
 			if !sleep(ctx, cfg.AcquireInterval) {
-				return time.Time{}, false
+				return time.Time{}, 0, false
 			}
 			continue
 		}
 		start := time.Now()
 		err := cfg.Locker.Acquire(ctx, cfg.Lease)
 		if err == nil {
+			var heldFor time.Duration
+			if !heldSince.IsZero() {
+				heldFor = start.Sub(heldSince)
+			}
 			if time.Since(start) < cfg.Lease/2 {
-				return start, true
+				return start, heldFor, true
 			}
 			if confirmed, ok := confirm(ctx, cfg); ok {
-				return confirmed, true
+				return confirmed, heldFor, true
 			}
-			if !sleep(ctx, cfg.AcquireInterval) {
-				return time.Time{}, false
+			errs++
+			heldSince = time.Time{}
+			if !sleep(ctx, backoffDelay(cfg.AcquireInterval, cfg.RestartBackoffMax, errs)) {
+				return time.Time{}, 0, false
 			}
 			continue
 		}
 		if ctx.Err() != nil {
-			return time.Time{}, false
+			return time.Time{}, 0, false
 		}
-		if !errors.Is(err, streaming.ErrLockHeld) {
+		wait := cfg.AcquireInterval
+		if errors.Is(err, streaming.ErrLockHeld) {
+			errs = 0
+			if heldSince.IsZero() {
+				heldSince = start
+			}
+		} else {
+			errs++
+			heldSince = time.Time{}
+			wait = backoffDelay(cfg.AcquireInterval, cfg.RestartBackoffMax, errs)
 			cfg.Metrics.acquireError()
-			cfg.Logger.Warn("leader: acquire failed", "err", err)
+			cfg.Logger.Warn("leader: acquire failed", "err", err, "retry_in", wait)
 		}
-		if !sleep(ctx, cfg.AcquireInterval) {
-			return time.Time{}, false
+		if !sleep(ctx, wait) {
+			return time.Time{}, 0, false
 		}
 	}
 }
@@ -257,8 +337,9 @@ const (
 )
 
 // runOnce runs one session under a held lock and releases the lock
-// afterwards. It returns the session error only when it is fatal.
-func runOnce(ctx context.Context, cfg Config, session SessionFunc, acquiredAt time.Time) (nextStep, error) {
+// afterwards. It returns the next action, how long session ran (excluding
+// release), and the session error only when it is fatal.
+func runOnce(ctx context.Context, cfg Config, session SessionFunc, acquiredAt time.Time) (nextStep, time.Duration, error) {
 	epoch := cfg.Locker.Epoch()
 	cfg.Metrics.sessionStarted(epoch)
 	cfg.Logger.Info("leader: session starting", "epoch", epoch)
@@ -277,7 +358,9 @@ func runOnce(ctx context.Context, cfg Config, session SessionFunc, acquiredAt ti
 		}()
 	}
 
+	sessionStart := time.Now()
 	err := session(sessionCtx, epoch)
+	ran := time.Since(sessionStart)
 	// A cancellation error is benign only when this loop cancelled the
 	// session. One from inside the session, such as a timed-out call, is
 	// classified like any other error.
@@ -308,15 +391,15 @@ func runOnce(ctx context.Context, cfg Config, session SessionFunc, acquiredAt ti
 		// lease was going away is still corruption.
 		cfg.Metrics.sessionEnded(reasonFatal)
 		cfg.Logger.Error("leader: session ended with a fatal error", "epoch", epoch, "err", err)
-		return nextElect, fmt.Errorf("leader: session epoch %d: %w", epoch, err)
+		return nextElect, ran, fmt.Errorf("leader: session epoch %d: %w", epoch, err)
 	case errors.Is(err, ErrDone):
 		cfg.Metrics.sessionEnded(reasonDone)
 		cfg.Logger.Info("leader: session done; lease released", "epoch", epoch, "err", err)
-		return nextDone, nil
+		return nextDone, ran, nil
 	case errors.Is(err, ErrStandby):
 		cfg.Metrics.sessionEnded(reasonStandby)
 		cfg.Logger.Info("leader: standing by; lease released", "epoch", epoch, "err", err, "retry_in", cfg.StandbyBackoff)
-		return nextStandby, nil
+		return nextStandby, ran, nil
 	case leaseLost:
 		cfg.Metrics.sessionEnded(reasonLeaseLost)
 		cfg.Logger.Warn("leader: lease lost; session ended", "epoch", epoch, "err", err)
@@ -327,7 +410,7 @@ func runOnce(ctx context.Context, cfg Config, session SessionFunc, acquiredAt ti
 		cfg.Metrics.sessionEnded(reasonRestart)
 		cfg.Logger.Warn("leader: session ended; starting a new one", "epoch", epoch, "err", err)
 	}
-	return nextElect, nil
+	return nextElect, ran, nil
 }
 
 // renew extends the lease every RenewInterval. It closes lost and cancels
