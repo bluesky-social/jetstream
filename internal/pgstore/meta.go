@@ -116,11 +116,21 @@ func (s *Store) MetaScan(ctx context.Context, lower, upper []byte, limit int) ([
 }
 
 func (s *Store) metaScan(ctx context.Context, lower, upper []byte, limit int) ([]MetaKV, error) {
-	// A nil upper encodes as NULL, which is what makes the bound optional.
-	rows, err := s.pool.Query(ctx,
-		`SELECT key, value FROM metadata_kv
-		 WHERE key >= $1 AND ($2::bytea IS NULL OR key < $2)
-		 ORDER BY key LIMIT $3`, nonNil(lower), upper, limit)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if upper == nil {
+		rows, err = s.pool.Query(ctx,
+			`SELECT key, value FROM metadata_kv
+			 WHERE key >= $1
+			 ORDER BY key LIMIT $2`, nonNil(lower), limit)
+	} else {
+		rows, err = s.pool.Query(ctx,
+			`SELECT key, value FROM metadata_kv
+			 WHERE key >= $1 AND key < $2
+			 ORDER BY key LIMIT $3`, nonNil(lower), upper, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

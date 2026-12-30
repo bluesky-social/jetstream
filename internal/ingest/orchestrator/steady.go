@@ -180,6 +180,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			g.Go(func() error {
 				err := backfill.RunFailedRepoRetry(gctx, backfill.RetryConfig{
 					Store:         o.cfg.Store,
+					ScanStore:     o.cfg.FailedRepoRetryScanStore,
 					Writer:        c.Writer(),
 					Repair:        rep,
 					HTTPClient:    o.cfg.HTTPClient,

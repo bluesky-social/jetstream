@@ -64,7 +64,12 @@ const (
 )
 
 type RetryConfig struct {
-	Store         metastore.Store
+	Store metastore.Store
+	// ScanStore is used only for the steady-state failed-repo candidate scan.
+	// In disaggregated mode it is a read-only store outside the leader session,
+	// so an optional maintenance scan cannot end a healthy writer session.
+	// Nil uses Store.
+	ScanStore     metastore.Store
 	Writer        *ingest.Writer
 	HTTPClient    *http.Client
 	RelayURL      string
@@ -180,7 +185,12 @@ func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
 				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 					return nil
 				}
-				return err
+				var scanErr *retryScanError
+				if !errors.As(err, &scanErr) {
+					return err
+				}
+				r.cfg.Metrics.incRetryScanFailures()
+				r.cfg.Logger.WarnContext(ctx, "failed repo retry scan failed; retrying next interval", "err", err)
 			}
 			timer.Reset(r.cfg.Interval)
 		}
@@ -255,6 +265,9 @@ func RunPendingRepoRetryPass(ctx context.Context, cfg RetryConfig) error {
 func newRetryRunner(cfg RetryConfig) (*retryRunner, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("backfill: retry: Store is required")
+	}
+	if cfg.ScanStore == nil {
+		cfg.ScanStore = cfg.Store
 	}
 	if cfg.Writer == nil {
 		return nil, fmt.Errorf("backfill: retry: Writer is required")
@@ -393,11 +406,22 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 	return nil
 }
 
+type retryScanError struct {
+	err error
+}
+
+func (e *retryScanError) Error() string { return e.err.Error() }
+func (e *retryScanError) Unwrap() error { return e.err }
+
 func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) error {
+	scanStore := r.cfg.ScanStore
+	if scanStore == nil {
+		scanStore = r.cfg.Store
+	}
 	prefix := []byte(repoKeyPrefix)
-	it, err := r.cfg.Store.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
+	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
 	if err != nil {
-		return fmt.Errorf("backfill: retry: open repo iter: %w", err)
+		return &retryScanError{err: fmt.Errorf("backfill: retry: open repo iter: %w", err)}
 	}
 	defer func() { _ = it.Close() }()
 
@@ -442,7 +466,7 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 		}
 	}
 	if err := it.Err(); err != nil {
-		return fmt.Errorf("backfill: retry: iter repo: %w", err)
+		return &retryScanError{err: fmt.Errorf("backfill: retry: iter repo: %w", err)}
 	}
 	return nil
 }

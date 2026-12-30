@@ -35,6 +35,7 @@ type Metrics struct {
 	CompletionQueueWait      prometheus.Histogram
 	ForcedCheckpointFlushes  prometheus.Counter
 	RetryPasses              prometheus.Counter
+	RetryScanFailures        prometheus.Counter
 	RetryCandidates          prometheus.Counter
 	RetryAttempts            prometheus.Counter
 	RetrySucceeded           prometheus.Counter
@@ -143,6 +144,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "failed_repo_retry_passes_total",
 			Help: "Number of steady-state failed-repo retry scans started.",
 		}),
+		RetryScanFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
+			Name: "failed_repo_retry_scan_failures_total",
+			Help: "Number of steady-state failed-repo candidate scans that failed and will retry next interval.",
+		}),
 		RetryCandidates: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name: "failed_repo_retry_candidates_total",
@@ -239,7 +245,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.CompletionQueued, m.CompletionQueueDepth, m.CompletionDurableBatches,
 		m.CompletionDurableRepos, m.CompletionStageErrors,
 		m.CompletionQueueWait, m.ForcedCheckpointFlushes,
-		m.RetryPasses, m.RetryCandidates, m.RetryAttempts,
+		m.RetryPasses, m.RetryScanFailures, m.RetryCandidates, m.RetryAttempts,
 		m.RetrySucceeded, m.RetryFailed, m.RetrySkippedHostParked,
 		m.RetryRequeued, m.RetryHostsAbandoned, m.RetryQueueRemaining,
 		m.HostsTotal, m.HostEnumeratedRepos, m.HostAttempts,
@@ -443,6 +449,12 @@ func (m *Metrics) incForcedCheckpointFlushes() {
 func (m *Metrics) incRetryPasses() {
 	if m != nil {
 		m.RetryPasses.Inc()
+	}
+}
+
+func (m *Metrics) incRetryScanFailures() {
+	if m != nil {
+		m.RetryScanFailures.Inc()
 	}
 }
 

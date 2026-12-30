@@ -48,8 +48,12 @@ type Config struct {
 	// DataDir. Nil uses the host OS filesystem.
 	FS vfs.FS
 
-	// Store is the shared metadata pebble db. Required.
+	// Store is the shared metadata store. Required.
 	Store metastore.Store
+	// FailedRepoRetryScanStore is the read handle for the optional steady-state
+	// failed-repo scan. Nil uses Store. Disaggregated mode provides a read-only
+	// handle outside the leader session so a scan failure cannot stop ingest.
+	FailedRepoRetryScanStore metastore.Store
 
 	// RelayURL is the upstream relay base URL (https or wss).
 	RelayURL string

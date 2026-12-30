@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/metastore"
 	"github.com/bluesky-social/jetstream/internal/metastore/pebblestore"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos"
@@ -154,6 +155,49 @@ func TestRetryRunner_ScanDueRejectsCorruptRows(t *testing.T) {
 	r := &retryRunner{cfg: RetryConfig{Store: s.db}}
 	err := r.scanDue(context.Background(), time.Now(), func(retryCandidate) error { return nil })
 	require.ErrorContains(t, err, "decode RepoStatus")
+	var scanErr *retryScanError
+	require.NotErrorAs(t, err, &scanErr, "corrupt metadata must remain fatal")
+}
+
+type failingScanStore struct {
+	metastore.Store
+	calls chan struct{}
+	err   error
+}
+
+func (s *failingScanStore) NewIter(context.Context, []byte, []byte) (metastore.Iterator, error) {
+	s.calls <- struct{}{}
+	return nil, s.err
+}
+
+func TestRunFailedRepoRetry_RetriesScanFailures(t *testing.T) {
+	t.Parallel()
+	st, writer, _ := newRetryTestWriter(t)
+	_ = newSeededStore(t, st, nil)
+	scanFailure := errors.New("scan timed out")
+	scanStore := &failingScanStore{Store: st, calls: make(chan struct{}, 2), err: scanFailure}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunFailedRepoRetry(ctx, RetryConfig{
+			Store: st, ScanStore: scanStore, Writer: writer,
+			HTTPClient: http.DefaultClient, RelayURL: "https://relay.invalid",
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Millisecond,
+		})
+	}()
+
+	for range 2 {
+		select {
+		case <-scanStore.calls:
+		case err := <-done:
+			t.Fatalf("retry loop exited after a scan failure: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("retry loop did not retry the failed scan")
+		}
+	}
+	cancel()
+	require.NoError(t, <-done)
 }
 
 func TestRetryRunner_ScanDueSkipsLegacyPending(t *testing.T) {
