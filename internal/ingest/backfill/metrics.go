@@ -15,7 +15,6 @@ const metricsSubsystem = "backfill"
 
 const (
 	retryScanOutcomeSuccess = "success"
-	retryScanOutcomeTimeout = "timeout"
 	retryScanOutcomeError   = "error"
 )
 
@@ -156,7 +155,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		RetryScanFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name: "failed_repo_retry_scan_failures_total",
-			Help: "Number of steady-state failed-repo candidate scans that timed out and will retry next interval.",
+			Help: "Number of steady-state failed-repo candidate scans that failed.",
 		}),
 		RetryScanDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
@@ -178,7 +177,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		RetryCandidates: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
 			Name: "failed_repo_retry_candidates_total",
-			Help: "Number of failed repo rows found eligible for steady-state retry.",
+			Help: "Number of eligible failed repos in completed steady-state candidate scans.",
 		}),
 		RetryAttempts: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem,
@@ -496,9 +495,9 @@ func (m *Metrics) observeRetryScan(outcome string, duration time.Duration, rows 
 	}
 }
 
-func (m *Metrics) incRetryCandidates() {
+func (m *Metrics) addRetryCandidates(n int) {
 	if m != nil {
-		m.RetryCandidates.Inc()
+		m.RetryCandidates.Add(float64(n))
 	}
 }
 

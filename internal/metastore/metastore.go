@@ -25,6 +25,10 @@ var ErrBatchCommitted = errors.New("metastore: batch already committed")
 // view of the PostgreSQL metadata table).
 var ErrReadOnly = errors.New("metastore: store is read-only")
 
+// ErrScanUnavailable marks a temporary read failure. Callers that can discard
+// partial results may retry the scan from the beginning.
+var ErrScanUnavailable = errors.New("metastore: scan unavailable")
+
 // Store is a durable, ordered, bytewise-keyed metadata store.
 //
 // Every successful write is durable when it returns: the Pebble

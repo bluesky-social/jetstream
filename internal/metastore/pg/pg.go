@@ -9,9 +9,15 @@ package pg
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"syscall"
 
 	"github.com/bluesky-social/jetstream/internal/metastore"
 	"github.com/bluesky-social/jetstream/internal/pgstore"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DefaultPageSize is the iterator's keyset page (plan S2.4).
@@ -130,7 +136,30 @@ type pageResult struct {
 }
 
 func (it *iter) scan(lower []byte) ([]pgstore.MetaKV, error) {
-	return it.s.cfg.DB.MetaScan(it.ctx, lower, it.upper, it.s.cfg.PageSize)
+	page, err := it.s.cfg.DB.MetaScan(it.ctx, lower, it.upper, it.s.cfg.PageSize)
+	if err != nil && temporaryScanError(err) {
+		return nil, fmt.Errorf("%w: %w", metastore.ErrScanUnavailable, err)
+	}
+	return page, err
+}
+
+// Only mark known availability failures. In particular, a server error can
+// also mean data or index corruption, even on a read-only query.
+func temporaryScanError(err error) bool {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case "57014", "55P03": // query canceled or lock unavailable
+			return true
+		case "57P01", "57P02", "57P03": // shutdown or starting up
+			return true
+		case "08000", "08001", "08003", "08006": // connection failures
+			return true
+		}
+		return false
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (it *iter) fetch() error {

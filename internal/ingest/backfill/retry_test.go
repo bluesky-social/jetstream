@@ -26,6 +26,8 @@ import (
 	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/gt"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,11 +154,8 @@ func TestRetryRunner_ScanDueRejectsCorruptRows(t *testing.T) {
 	s := newTestStore(t)
 	require.NoError(t, s.db.Set(context.Background(), repoKey("did:plc:corrupt"), []byte("not json")))
 
-	r := &retryRunner{cfg: RetryConfig{Store: s.db}}
-	err := r.scanDue(context.Background(), time.Now(), func(retryCandidate) error { return nil })
-	require.ErrorContains(t, err, "decode RepoStatus")
-	var scanErr *retryScanError
-	require.NotErrorAs(t, err, &scanErr, "corrupt metadata must remain fatal")
+	r := &retryRunner{cfg: RetryConfig{Store: s.db, ScanStore: s.db, Logger: slog.Default(), now: time.Now}}
+	require.ErrorContains(t, r.runPass(t.Context()), "decode RepoStatus")
 }
 
 type failingScanStore struct {
@@ -171,50 +170,51 @@ func (s *failingScanStore) NewIter(context.Context, []byte, []byte) (metastore.I
 }
 
 type failingScanIterator struct {
+	metastore.Iterator
 	err error
 }
 
-func (*failingScanIterator) Next() bool    { return false }
-func (*failingScanIterator) Key() []byte   { return nil }
-func (*failingScanIterator) Value() []byte { return nil }
 func (it *failingScanIterator) Err() error { return it.err }
-func (*failingScanIterator) Close() error  { return nil }
 
 type failingIteratorScanStore struct {
 	metastore.Store
 	err error
 }
 
-func (s *failingIteratorScanStore) NewIter(context.Context, []byte, []byte) (metastore.Iterator, error) {
-	return &failingScanIterator{err: s.err}, nil
-}
-
-type scanSQLStateError struct {
-	code    string
-	message string
-}
-
-func (e *scanSQLStateError) Error() string    { return e.message }
-func (e *scanSQLStateError) SQLState() string { return e.code }
-
-func TestIsRetryScanTimeout(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "deadline", err: &retryScanError{err: context.DeadlineExceeded}, want: true},
-		{name: "postgres statement timeout", err: &retryScanError{err: &scanSQLStateError{code: "57014", message: "canceling statement due to statement timeout"}}, want: true},
-		{name: "postgres user cancel", err: &retryScanError{err: &scanSQLStateError{code: "57014", message: "canceling statement due to user request"}}},
-		{name: "timeout-shaped generic error", err: &retryScanError{err: errors.New("scan timed out")}},
-		{name: "non-scan deadline", err: context.DeadlineExceeded},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tc.want, isRetryScanTimeout(tc.err))
-		})
+func (s *failingIteratorScanStore) NewIter(ctx context.Context, lower, upper []byte) (metastore.Iterator, error) {
+	it, err := s.Store.NewIter(ctx, lower, upper)
+	if err != nil {
+		return nil, err
 	}
+	return &failingScanIterator{Iterator: it, err: s.err}, nil
+}
+
+func TestRetryPass_CanceledQueryDiscardsPartialCandidates(t *testing.T) {
+	t.Parallel()
+	st := newTestStore(t)
+	require.NoError(t, st.putRepoStatus("did:plc:due", &RepoStatus{Active: true, Backfill: RepoBackfillStatus{Status: StatusFailed}}))
+	m := NewMetrics(prometheus.NewRegistry())
+	r := &retryRunner{cfg: RetryConfig{
+		Store: st.db, ScanStore: &failingIteratorScanStore{Store: st.db, err: metastore.ErrScanUnavailable},
+		Logger: slog.Default(), Metrics: m, now: time.Now,
+	}}
+	require.NoError(t, r.runPass(t.Context()))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.RetryScanFailures))
+	require.Zero(t, testutil.ToFloat64(m.RetryCandidates))
+	require.Zero(t, testutil.ToFloat64(m.RetryAttempts))
+	require.Zero(t, testutil.ToFloat64(m.RetryScanLastSuccess))
+	require.Equal(t, 1, testutil.CollectAndCount(m.RetryScanRows))
+}
+
+func TestRetryScan_ShutdownDoesNotRecordFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m := NewMetrics(prometheus.NewRegistry())
+	r := &retryRunner{cfg: RetryConfig{Metrics: m, ScanStore: &failingScanStore{calls: make(chan struct{}, 1), err: ctx.Err()}}}
+	require.ErrorIs(t, r.scanDue(ctx, time.Now(), nil), context.Canceled)
+	require.Zero(t, testutil.CollectAndCount(m.RetryScanDuration))
+	require.Zero(t, testutil.CollectAndCount(m.RetryScanRows))
 }
 
 func TestRunFailedRepoRetry_RetriesScanTimeouts(t *testing.T) {
@@ -258,8 +258,6 @@ func TestRunFailedRepoRetry_PrimaryStoreTimeoutIsFatal(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Interval: time.Nanosecond,
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	var scanErr *retryScanError
-	require.NotErrorAs(t, err, &scanErr)
 }
 
 func TestRunFailedRepoRetry_PropagatesUnexpectedScanErrors(t *testing.T) {
@@ -303,8 +301,6 @@ func TestRunPendingRepoRetryPass_UsesPrimaryStoreAndPropagatesTimeouts(t *testin
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	var scanErr *retryScanError
-	require.NotErrorAs(t, err, &scanErr)
 }
 
 func TestRetryRunner_ScanDueSkipsLegacyPending(t *testing.T) {

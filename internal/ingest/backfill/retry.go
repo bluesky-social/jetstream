@@ -185,11 +185,7 @@ func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
 				if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 					return nil
 				}
-				if !isRetryScanTimeout(err) {
-					return err
-				}
-				r.cfg.Metrics.incRetryScanFailures()
-				r.cfg.Logger.WarnContext(ctx, "failed repo retry scan timed out; retrying next interval", "err", err)
+				return err
 			}
 			timer.Reset(r.cfg.Interval)
 		}
@@ -209,6 +205,7 @@ func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
 func RunPendingRepoRetryPass(ctx context.Context, cfg RetryConfig) error {
 	cfg.eligibleStatus = func(st Status) bool { return st == StatusPending }
 	cfg.pendingPass = true
+	cfg.ScanStore = nil // Pending repos must be recovered before serving.
 	r, err := newRetryRunner(cfg)
 	if err != nil {
 		return err
@@ -356,12 +353,23 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 		return s
 	}
 	if err := r.scanDue(ctx, r.cfg.now(), func(cand retryCandidate) error {
-		r.cfg.Metrics.incRetryCandidates()
 		cand.Host, cand.PDS = intern(cand.Host), intern(cand.PDS)
 		cands = append(cands, cand)
 		return nil
 	}); err != nil {
-		return err
+		// No workers have started, so a failed optional read costs only this pass.
+		temporary := errors.Is(err, metastore.ErrScanUnavailable) || errors.Is(err, context.DeadlineExceeded)
+		if r.cfg.ScanStore == nil || !temporary {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.cfg.Logger.WarnContext(ctx, "failed repo retry scan failed; retrying next interval", "err", err)
+		return nil
+	}
+	if !r.cfg.pendingPass {
+		r.cfg.Metrics.addRetryCandidates(len(cands))
 	}
 	r.cfg.Logger.InfoContext(ctx, "failed repo retry pass collected candidates",
 		"candidates", len(cands),
@@ -402,26 +410,6 @@ func (r *retryRunner) runPass(ctx context.Context) error {
 	return nil
 }
 
-type retryScanError struct {
-	err error
-}
-
-func (e *retryScanError) Error() string { return e.err.Error() }
-func (e *retryScanError) Unwrap() error { return e.err }
-
-func isRetryScanTimeout(err error) bool {
-	var scanErr *retryScanError
-	if !errors.As(err, &scanErr) {
-		return false
-	}
-	if errors.Is(scanErr, context.DeadlineExceeded) {
-		return true
-	}
-	var sqlErr interface{ SQLState() string }
-	return errors.As(scanErr, &sqlErr) && sqlErr.SQLState() == "57014" &&
-		strings.Contains(strings.ToLower(scanErr.Error()), "statement timeout")
-}
-
 func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(retryCandidate) error) (err error) {
 	clock := r.cfg.now
 	if clock == nil {
@@ -431,30 +419,25 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 	rows := 0
 	if !r.cfg.pendingPass {
 		defer func() {
+			if ctx.Err() != nil {
+				return
+			}
 			outcome := retryScanOutcomeSuccess
 			if err != nil {
 				outcome = retryScanOutcomeError
-				if isRetryScanTimeout(err) {
-					outcome = retryScanOutcomeTimeout
-				}
+				r.cfg.Metrics.incRetryScanFailures()
 			}
 			r.cfg.Metrics.observeRetryScan(outcome, clock().Sub(started), rows)
 		}()
 	}
-	scanStore := r.cfg.Store
-	retryable := false
-	if r.cfg.ScanStore != nil && !r.cfg.pendingPass {
-		scanStore = r.cfg.ScanStore
-		retryable = true
+	scanStore := r.cfg.ScanStore
+	if scanStore == nil {
+		scanStore = r.cfg.Store
 	}
 	prefix := []byte(repoKeyPrefix)
 	it, err := scanStore.NewIter(ctx, prefix, metastore.PrefixUpperBound(prefix))
 	if err != nil {
-		err = fmt.Errorf("backfill: retry: open repo iter: %w", err)
-		if retryable {
-			return &retryScanError{err: err}
-		}
-		return err
+		return fmt.Errorf("backfill: retry: open repo iter: %w", err)
 	}
 	defer func() { _ = it.Close() }()
 
@@ -500,11 +483,7 @@ func (r *retryRunner) scanDue(ctx context.Context, now time.Time, yield func(ret
 		}
 	}
 	if err := it.Err(); err != nil {
-		err = fmt.Errorf("backfill: retry: iter repo: %w", err)
-		if retryable {
-			return &retryScanError{err: err}
-		}
-		return err
+		return fmt.Errorf("backfill: retry: iter repo: %w", err)
 	}
 	return nil
 }
