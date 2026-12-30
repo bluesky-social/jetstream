@@ -45,12 +45,12 @@ func (c keyClass) String() string {
 // Prefixes and keys of the local metadata, from the code that writes them.
 var (
 	copyPrefixes = []string{
-		"repo/", "handle/", "pdshost/", "host/",
+		"repo/", "handle/", "pdshost/", "host/", "retry/failed/",
 		"backfill/timing/",
 		"sync/chain/", "sync/host/", "sync/ident/", "sync/acct/",
 	}
 	copyKeys = []string{
-		"backfill/counts", "phase/entered_at", "compaction/seq",
+		"backfill/counts", "backfill/failed_retry_index_v1", "phase/entered_at", "compaction/seq",
 		// Retired backfill cursors: startup refuses a non-empty one in
 		// either mode, so they copy as they are.
 		"relay/list_repos_cursor", "bootstrap/last_listrepos_cursor",
