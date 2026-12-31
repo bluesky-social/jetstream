@@ -18,7 +18,8 @@ const FormatVersion = 1
 // it, so layer 3 exercises the same checks production runs.
 type DB interface {
 	// Begin opens a leader write transaction at READ COMMITTED. The first
-	// statement a script runs in it is always Tx.FenceBump.
+	// statement a script runs in it is always a fence: Tx.FenceBump,
+	// Tx.FenceBumpAt, or (for TxGC/TxObjects) Tx.Fence.
 	Begin(ctx context.Context, kind TxKind) (Tx, error)
 	// BeginRead opens a REPEATABLE READ READ ONLY transaction: every read
 	// through it sees one snapshot.
@@ -91,6 +92,14 @@ type MetaCheck struct {
 // archive row lock is held for as many round trips as a script makes after
 // its fence, so a script that knows its reads up front makes one.
 type Tx interface {
+	// Fence runs the §6.4 epoch fence without advancing catalog_revision,
+	// then reads, in one round trip. It takes the identical archive row
+	// lock as FenceBump for internal transactions (TxGC, TxObjects) whose
+	// writes are not follower-visible, avoiding spurious catalog_revision
+	// bumps and dead archive tuples. ok=false means the epoch is stale:
+	// the reads did not run and locked nothing, and the transaction is
+	// aborted, so Rollback is the only call left.
+	Fence(ctx context.Context, epoch uint64, reads ...Read) (ok bool, err error)
 	// FenceBump runs the §6.4 fence, then reads, in one round trip. The
 	// reads run after the fence, so under its row lock: they see every
 	// transaction that committed before this one took the lock. ok=false

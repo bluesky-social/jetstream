@@ -133,6 +133,24 @@ func (t *tx) view() *state {
 
 func (t *tx) now() time.Time { return t.db.now() }
 
+func (t *tx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	held := t.locked
+	if err := t.stmt(ctx, "fence", true); err != nil {
+		return false, err
+	}
+	if t.s.archive.WriterEpoch != epoch {
+		if !held {
+			t.release()
+		}
+		_ = t.abort(errFenced)
+		return false, nil
+	}
+	if err := t.Read(ctx, reads...); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (t *tx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
 	held := t.locked
 	if err := t.stmt(ctx, "fence", true); err != nil {

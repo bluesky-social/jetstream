@@ -69,6 +69,11 @@ func (t *callTx) roundTrip(name string) {
 	t.db.calls[t.kind][t.n] = append(t.db.calls[t.kind][t.n], name)
 }
 
+func (t *callTx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	t.roundTrip("Fence")
+	return t.tx.Fence(ctx, epoch, reads...)
+}
+
 func (t *callTx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
 	t.roundTrip("FenceBump")
 	return t.tx.FenceBump(ctx, epoch, reads...)

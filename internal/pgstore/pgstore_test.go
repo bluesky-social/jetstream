@@ -766,9 +766,9 @@ func TestPipelinedRoundTrips(t *testing.T) {
 		run   func()
 		want  int64
 	}{
-		// BEGIN+fence+lookup, then insert+NOTIFY+COMMIT.
+		// BEGIN+fence+lookup, then insert+COMMIT (no NOTIFY on TxObjects).
 		{"BeginUploads", nil, beginUploads, 2},
-		// BEGIN+fence+lookup, then NOTIFY+COMMIT.
+		// BEGIN+fence+lookup, then COMMIT (no NOTIFY on TxObjects).
 		{"BeginUploads dedup", nil, dedup, 2},
 		// BEGIN+fence+seq+segment+last block+object rows, then
 		// object updates+insert+meta+NOTIFY+COMMIT.

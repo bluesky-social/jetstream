@@ -238,8 +238,47 @@ const fenceSQL = `WITH f AS (
 	RETURNING catalog_revision)
  SELECT max(catalog_revision) * (1 / count(*)) FROM f`
 
-// fencedCode is division_by_zero, which only fenceSQL's stale case raises.
+// fenceNoBumpSQL takes the identical archive FOR UPDATE row lock as fenceSQL
+// without advancing catalog_revision or creating a dead archive tuple.
+// MATERIALIZED prevents the planner from inlining FOR UPDATE into the outer
+// aggregate query (which PostgreSQL forbids).
+const fenceNoBumpSQL = `WITH f AS MATERIALIZED (
+	SELECT 1 FROM archive WHERE id = 1 AND writer_epoch = $1 FOR UPDATE)
+ SELECT 1 / count(*) FROM f`
+
+// fencedCode is division_by_zero, which only fenceSQL/fenceNoBumpSQL's stale
+// case raises.
 const fencedCode = "22012"
+
+func (t *tx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	stmts, err := readStmts(reads)
+	if err != nil {
+		return false, t.fail("fence", err)
+	}
+	b := &pgx.Batch{}
+	b.Queue(fenceNoBumpSQL, epoch)
+	queueReads(b, stmts)
+	br, err := t.send(ctx, b)
+	if err != nil {
+		return false, t.fail("fence", err)
+	}
+	var one int64
+	err = br.QueryRow().Scan(&one)
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == fencedCode {
+		_ = br.Close()
+		t.span.SetAttributes(attribute.Bool("fenced", true))
+		return false, nil
+	}
+	if err != nil {
+		_ = br.Close()
+		return false, t.fail("fence", err)
+	}
+	if err := t.scanReads(br, stmts); err != nil {
+		return false, err
+	}
+	t.span.SetAttributes(attribute.Int64("epoch", int64(epoch)))
+	return true, nil
+}
 
 func (t *tx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
 	stmts, err := readStmts(reads)
