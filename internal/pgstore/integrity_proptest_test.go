@@ -317,13 +317,21 @@ func TestIntegrity_ObjectsReferencedTriggerProperty(t *testing.T) {
 			cleanupSQL, cleanupArgs = `DELETE FROM segment_generations WHERE generation_id = $1`, []any{genID}
 		}
 
-		// Transitioning a referenced object to 'deleting' or 'uploading' must fail.
+		// Transitioning a referenced object to 'deleting' or 'uploading' must fail,
+		// both individually and as part of a multi-row UPDATE batch.
+		unreferenced := mkObj(fmt.Sprintf("trig-unref-%s-%d", kind, i))
 		for _, badState := range []string{"deleting", "uploading"} {
 			_, err = s.Pool().Exec(ctx, `UPDATE objects SET state = $1 WHERE object_id = $2`, badState, target)
 			var pgErr *pgconn.PgError
 			require.ErrorAs(t, err, &pgErr, "kind=%s state=%s must be rejected by trigger", kind, badState)
 			require.Equal(t, "23503", pgErr.Code)
 			require.Equal(t, "objects_referenced_must_be_available", pgErr.ConstraintName)
+
+			_, err = s.Pool().Exec(ctx, `UPDATE objects SET state = $1 WHERE object_id IN ($2, $3)`, badState, unreferenced, target)
+			var batchErr *pgconn.PgError
+			require.ErrorAs(t, err, &batchErr, "kind=%s batch state=%s must be rejected atomically", kind, badState)
+			require.Equal(t, "23503", batchErr.Code)
+			require.Equal(t, "objects_referenced_must_be_available", batchErr.ConstraintName)
 		}
 
 		// Non-state updates (e.g. unreferenced_at) stay allowed while available.
