@@ -24,6 +24,29 @@ func InitMigrationStorage(ctx context.Context, cfg StorageConfig) (catalog.Archi
 	return initStorage(ctx, cfg, (*StorageBackend).InitMigration)
 }
 
+// MigrateStorage is `jetstream storage migrate`: it applies every pending
+// SchemaVersion=1-compatible online DDL migration to the configured PostgreSQL
+// archive and returns the names of migrations applied during this run.
+func MigrateStorage(ctx context.Context, cfg PGConfig) ([]string, error) {
+	if cfg.URL == "" {
+		return nil, errors.New("storage migrate: JETSTREAM_PG_URL is required")
+	}
+	pg, err := pgstore.Open(ctx, pgstore.Config{
+		URL:                  cfg.URL,
+		MaxConns:             int32(cfg.MaxConns),
+		ReadStatementTimeout: cfg.ReadStatementTimeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("storage migrate: connect to PostgreSQL: %w", err)
+	}
+	defer pg.Close()
+	applied, err := pg.MigrateOnline(ctx)
+	if err != nil {
+		return applied, fmt.Errorf("storage migrate: %w", err)
+	}
+	return applied, nil
+}
+
 func initStorage(ctx context.Context, cfg StorageConfig, initFn func(*StorageBackend, context.Context, time.Duration) (catalog.ArchiveRow, error)) (catalog.ArchiveRow, error) {
 	// Errors name variables, never values, so none can carry the password.
 	switch {

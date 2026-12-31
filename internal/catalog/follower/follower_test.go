@@ -181,8 +181,9 @@ func TestFollower_LostNotifyCoveredByPoll(t *testing.T) {
 	})
 }
 
-// A catalog read that hangs is cut off, and the next tick reads again; one
-// hung read costs no readiness.
+// A ReadChanges that hangs is cut off at readChangesTimeout and recovers in
+// the same tick via the chunked readTx fallback; one hung ReadChanges costs
+// neither an error nor readiness.
 func TestFollower_HungReadTimesOut(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -203,7 +204,7 @@ func TestFollower_HungReadTimesOut(t *testing.T) {
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		require.Empty(t, r.db.Unfired())
-		require.Equal(t, float64(1), testutil.ToFloat64(metrics.RefreshErrors))
+		require.Zero(t, testutil.ToFloat64(metrics.RefreshErrors))
 		require.Zero(t, testutil.ToFloat64(metrics.RefreshRunning))
 		require.Less(t, testutil.ToFloat64(metrics.Lag), 1.0)
 		require.Equal(t, uint64(3), f.Log().TipSeq())

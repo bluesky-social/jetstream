@@ -3,6 +3,7 @@ package follower
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -33,7 +34,6 @@ type changes struct {
 	gaps       *seqspace.Gaps
 	segments   []catalog.SegmentRow
 	gens       []catalog.GenerationRow
-	genBlocks  map[uint64][]catalog.GenerationBlockRow
 	activeRows []catalog.ActiveBlockRow
 	activeKeys []catalog.ActiveBlockKey
 	hot        []catalog.HotBatchRow
@@ -50,12 +50,26 @@ var metaKeys = [][]byte{
 }
 
 // read runs the tick's one read transaction. It returns nil changes when
-// the catalog revision equals old's.
+// the catalog revision equals old's. If the single-pipeline ReadChanges times
+// out while the caller's context is still live, it falls back to the chunked
+// readTx path rather than retrying the same range until MaxViewAge expires.
 func (f *Follower) read(ctx context.Context, old *mirror) (*changes, error) {
 	if old != nil {
 		c, ok, err := f.readChanges(ctx, old)
-		if err != nil || ok {
-			return c, err
+		switch {
+		case err == nil && ok:
+			return c, nil
+		case err == nil:
+			// Phase transition or Overflow: fall through to chunked readTx.
+		case ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, catalog.ErrQueryTimeout)):
+			f.log.Warn("ReadChanges timed out; falling back to chunked readTx", slog.Any("error", err))
+			// Bound the incremental fallback on the client too: a hung
+			// connection ignores server-side statement_timeout.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, max(readChangesTimeout, f.cfg.MaxViewAge))
+			defer cancel()
+		default:
+			return nil, err
 		}
 	}
 	rtx, err := f.cfg.DB.BeginRead(ctx)
@@ -105,7 +119,7 @@ func (f *Follower) readChanges(ctx context.Context, old *mirror) (*changes, bool
 	if unchanged, err := f.checkArchive(rc.Archive, old); err != nil || unchanged {
 		return nil, true, err
 	}
-	c := &changes{archive: rc.Archive, genBlocks: map[uint64][]catalog.GenerationBlockRow{}}
+	c := &changes{archive: rc.Archive}
 	if err := f.parseMeta(c, rc.Meta); err != nil {
 		return nil, false, err
 	}
@@ -122,11 +136,6 @@ func (f *Follower) readChanges(ctx context.Context, old *mirror) (*changes, bool
 	for _, g := range rc.Generations {
 		if fresh[g.ID] {
 			c.gens = append(c.gens, g)
-		}
-	}
-	for _, gb := range rc.GenerationBlocks {
-		if fresh[gb.GenerationID] {
-			c.genBlocks[gb.GenerationID] = append(c.genBlocks[gb.GenerationID], gb)
 		}
 	}
 	c.activeRows, c.activeKeys, c.hot = rc.ActiveBlocks, rc.ActiveBlockKeys, rc.HotBatches
@@ -206,11 +215,6 @@ func (c *changes) wantObjects(old *mirror) []uint64 {
 	for _, g := range c.gens {
 		need(g.FooterObjectID)
 	}
-	for _, gbs := range c.genBlocks {
-		for _, gb := range gbs {
-			need(gb.ObjectID)
-		}
-	}
 	for _, b := range c.activeRows {
 		need(b.ObjectID)
 	}
@@ -231,7 +235,7 @@ func (f *Follower) readTx(ctx context.Context, rtx catalog.ReadTx, old *mirror) 
 	if unchanged, err := f.checkArchive(arch, old); err != nil || unchanged {
 		return nil, err
 	}
-	c := &changes{archive: arch, genBlocks: map[uint64][]catalog.GenerationBlockRow{}}
+	c := &changes{archive: arch}
 
 	meta, err := rtx.MetaGet(ctx, metaKeys)
 	if err != nil {
@@ -259,23 +263,12 @@ func (f *Follower) readTx(ctx context.Context, rtx catalog.ReadTx, old *mirror) 
 		}
 	}
 	if len(genIDs) > 0 {
+		// Both full and incremental loads skip reading sealed generation_blocks
+		// and sealed-block object rows: each generation's block list comes from
+		// its S3 footer, and its block->object rows load on demand into
+		// genBlockCache when a reader actually fetches that segment.
 		if c.gens, err = rtx.Generations(ctx, genIDs); err != nil {
 			return nil, err
-		}
-		// Full loads (pod cold start and phase transitions) skip reading all
-		// generation_blocks and sealed-block object rows: each generation's
-		// block list comes from its S3 footer, and its block->object rows load
-		// on demand when a reader actually fetches that segment. Incremental
-		// ticks carry only a handful of newly sealed generations, so loading
-		// them eagerly stays cheap.
-		if !c.full {
-			gbs, err := rtx.GenerationBlocks(ctx, genIDs)
-			if err != nil {
-				return nil, err
-			}
-			for _, gb := range gbs {
-				c.genBlocks[gb.GenerationID] = append(c.genBlocks[gb.GenerationID], gb)
-			}
 		}
 	}
 	if c.activeRows, err = rtx.ActiveBlocksSince(ctx, since); err != nil {
@@ -339,7 +332,7 @@ type loadedGen struct {
 // rows cover c.
 func (f *Follower) build(ctx context.Context, old *mirror, c *changes, rd *protocol.Reader, objects objIndex) (*mirror, []loadedGen, error) {
 	loaded, err := gt.ConcurrentN(ctx, c.gens, f.cfg.ReadConcurrency, func(row catalog.GenerationRow) (loadedGen, error) {
-		return loadGeneration(ctx, rd, row, c.genBlocks[row.ID], !c.full, objects, f.genBlocks)
+		return loadGeneration(ctx, rd, row)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -379,16 +372,12 @@ func (f *Follower) build(ctx context.Context, old *mirror, c *changes, rd *proto
 }
 
 // loadGeneration fetches row's footer and checks that the header and footer
-// describe one segment file. When hasGenBlocks is true (incremental tick), it
-// also validates generation_blocks against the footer and seeds cache.
+// describe one segment file. Sealed block->object mappings load lazily on
+// demand via Follower.loadGenBlocks.
 func loadGeneration(
 	ctx context.Context,
 	rd *protocol.Reader,
 	row catalog.GenerationRow,
-	gbs []catalog.GenerationBlockRow,
-	hasGenBlocks bool,
-	objects objIndex,
-	cache *genBlockCache,
 ) (loadedGen, error) {
 	bad := func(format string, args ...any) error {
 		return catalog.Corruptf(catalog.SourceGeneration, "%s segment %d generation %d: %s",
@@ -436,13 +425,6 @@ func loadGeneration(
 		footerLen: int64(len(footer)),
 		blocks:    blocks,
 		size:      int64(hdr.FooterOffset) + int64(len(footer)),
-	}
-	if hasGenBlocks {
-		bd, err := validateGenBlocks(g, gbs, objects.get)
-		if err != nil {
-			return loadedGen{}, err
-		}
-		cache.put(g.id, bd)
 	}
 	return loadedGen{gen: g, footer: footer}, nil
 }

@@ -17,23 +17,29 @@ expected-tier: disagg
 tiers: disagg
 
 diff --git a/internal/catalog/scripts.go b/internal/catalog/scripts.go
-index 77b9d77..46b7599 100644
 --- a/internal/catalog/scripts.go
 +++ b/internal/catalog/scripts.go
-@@ -858,17 +858,6 @@ func (s *Session) GCClaim(ctx context.Context, gcDelay, orphanAge time.Duration,
- 		if rows, err = tx.ClaimObjects(ctx, gcDelay, orphanAge, limit); err != nil {
- 			return err
+@@ -1104,24 +1104,8 @@ func (s *Session) GCClaim(ctx context.Context, gcDelay, orphanAge time.Duration,
+ 		if !resumed {
+ 			if rows, err = tx.ClaimObjects(ctx, gcDelay, orphanAge, limit); err != nil {
+ 				return err
+ 			}
  		}
--		ids := make([]uint64, len(rows))
--		for i, r := range rows {
--			ids[i] = r.ID
--		}
--		refs, err := tx.ReferencedObjects(ctx, ids)
--		if err != nil {
--			return err
--		}
--		if len(refs) > 0 {
--			return Corruptf(SourceGC, "claimed objects %v are referenced", refs)
+-		if len(rows) > 0 {
+-			ids := make([]uint64, len(rows))
+-			for i, r := range rows {
+-				ids[i] = r.ID
+-			}
+-			refs, err := tx.ReferencedObjects(ctx, ids)
+-			if err != nil {
+-				return err
+-			}
+-			if len(refs) > 0 {
+-				if resumed {
+-					return Corruptf(SourceGC, "resumed deleting objects %v are referenced", refs)
+-				}
+-				return Corruptf(SourceGC, "claimed objects %v are referenced", refs)
+-			}
 -		}
  		out = rows
  		return nil

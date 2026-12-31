@@ -323,6 +323,14 @@ type gcContentionTx struct {
 	recorded    bool
 }
 
+func (tx *gcContentionTx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	start := time.Now()
+	ok, err := tx.Tx.Fence(ctx, epoch, reads...)
+	elapsed := gcContentionMS(time.Since(start))
+	tx.observation.FenceMS = &elapsed
+	return ok, err
+}
+
 func (tx *gcContentionTx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
 	start := time.Now()
 	rev, ok, err := tx.Tx.FenceBump(ctx, epoch, reads...)

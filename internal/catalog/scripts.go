@@ -243,6 +243,39 @@ func (s *Session) runBody(ctx context.Context, kind TxKind, tx Tx, reads []Read,
 	return rev, nil
 }
 
+// runInternal is run for internal leader transactions (TxGC, TxObjects) whose
+// changes are not follower-visible: it takes the epoch fence lock on archive
+// without bumping catalog_revision or sending NOTIFY, so GC sweeps and object
+// uploads never wake follower pods or invalidate FenceBumpAt's s.rev.
+func (s *Session) runInternal(ctx context.Context, kind TxKind, reads []Read, body func(tx Tx) error) error {
+	if err := s.ended(); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin(ctx, kind)
+	if err != nil {
+		return s.fail(sessionEnded(string(kind)+": begin", err))
+	}
+	ok, err := tx.Fence(ctx, s.epoch, reads...)
+	if err != nil {
+		err = sessionEnded(string(kind)+": fence", err)
+	} else if !ok {
+		s.lm.FenceFailure()
+		err = fmt.Errorf("%s: epoch %d: %w", kind, s.epoch, ErrFenced)
+	} else if err = body(tx); err != nil {
+		err = sessionEnded(string(kind), err)
+	} else if err = tx.Commit(ctx); err != nil && !errors.Is(err, ErrPrecondition) {
+		err = sessionEnded(string(kind)+": commit result unknown", err)
+	}
+	if errors.Is(err, ErrPrecondition) {
+		err = Corruptf(SourceInvariant, "%s: a guarded write changed no row: %v", kind, err)
+	}
+	if err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return s.fail(err)
+	}
+	return nil
+}
+
 // seqRead reads and locks ns's seq key, for checkSeq.
 func seqRead(ns Namespace) *MetaRead {
 	return &MetaRead{Key: []byte(SeqKey(ns))}
@@ -1045,7 +1078,7 @@ func (s *Session) CompareAndSetMeta(ctx context.Context, key string, prior, valu
 // GCMark is one page of the §13 mark, in one fenced transaction.
 func (s *Session) GCMark(ctx context.Context, after uint64, limit int) (MarkPage, error) {
 	var page MarkPage
-	_, err := s.run(ctx, TxGC, nil, func(tx Tx, rev uint64) error {
+	err := s.runInternal(ctx, TxGC, nil, func(tx Tx) error {
 		var err error
 		page, err = tx.MarkUnreferenced(ctx, after, limit)
 		return err
@@ -1055,31 +1088,39 @@ func (s *Session) GCMark(ctx context.Context, after uint64, limit int) (MarkPage
 
 // GCClaim is the §13 claim, in one fenced transaction. It returns the
 // objects the caller deletes next. Deleting rows left by a GC run that did
-// not finish come first, as they are; only when there are none does it
-// claim fresh objects. A fresh claim re-runs the reference checks: §7.4
-// clears unreferenced_at on every reference, so a claimed object that is
-// referenced is corruption.
+// not finish come first; only when there are none does it claim fresh
+// objects. Both resumed deleting rows and fresh claims run the reference
+// checks before returning keys for S3 deletion: §7.4 clears unreferenced_at
+// on every reference, so any deleting or claimed object that is referenced
+// is corruption.
 func (s *Session) GCClaim(ctx context.Context, gcDelay, orphanAge time.Duration, limit int) ([]ObjectRow, error) {
 	var out []ObjectRow
-	_, err := s.run(ctx, TxGC, nil, func(tx Tx, rev uint64) error {
+	err := s.runInternal(ctx, TxGC, nil, func(tx Tx) error {
 		rows, err := tx.DeletingObjects(ctx, limit)
-		if err != nil || len(rows) > 0 {
-			out = rows
-			return err
-		}
-		if rows, err = tx.ClaimObjects(ctx, gcDelay, orphanAge, limit); err != nil {
-			return err
-		}
-		ids := make([]uint64, len(rows))
-		for i, r := range rows {
-			ids[i] = r.ID
-		}
-		refs, err := tx.ReferencedObjects(ctx, ids)
 		if err != nil {
 			return err
 		}
-		if len(refs) > 0 {
-			return Corruptf(SourceGC, "claimed objects %v are referenced", refs)
+		resumed := len(rows) > 0
+		if !resumed {
+			if rows, err = tx.ClaimObjects(ctx, gcDelay, orphanAge, limit); err != nil {
+				return err
+			}
+		}
+		if len(rows) > 0 {
+			ids := make([]uint64, len(rows))
+			for i, r := range rows {
+				ids[i] = r.ID
+			}
+			refs, err := tx.ReferencedObjects(ctx, ids)
+			if err != nil {
+				return err
+			}
+			if len(refs) > 0 {
+				if resumed {
+					return Corruptf(SourceGC, "resumed deleting objects %v are referenced", refs)
+				}
+				return Corruptf(SourceGC, "claimed objects %v are referenced", refs)
+			}
 		}
 		out = rows
 		return nil
@@ -1094,7 +1135,7 @@ func (s *Session) GCClaim(ctx context.Context, gcDelay, orphanAge time.Duration,
 // rows of deleted objects that are still deleting, and returns how many.
 func (s *Session) GCForget(ctx context.Context, ids []uint64) (int, error) {
 	var n int
-	_, err := s.run(ctx, TxGC, nil, func(tx Tx, rev uint64) error {
+	err := s.runInternal(ctx, TxGC, nil, func(tx Tx) error {
 		var err error
 		n, err = tx.ForgetObjects(ctx, ids)
 		return err
@@ -1263,7 +1304,7 @@ func (s *Session) beginUploads(ctx context.Context, calls []*uploadCall) ([][]Up
 		at  [][2]int
 		ids []uint64
 	)
-	_, err := s.run(ctx, TxObjects, reads, func(tx Tx, rev uint64) error {
+	err := s.runInternal(ctx, TxObjects, reads, func(tx Tx) error {
 		var fresh []NewObject
 		for i, c := range calls {
 			slots[i] = make([]UploadSlot, len(c.reqs))
@@ -1306,7 +1347,7 @@ func (s *Session) MarkAvailable(ctx context.Context, ref ObjectRef) (uint64, err
 	ref.Pending = true
 	objs := newObjectReads(ref)
 	var id uint64
-	_, err := s.run(ctx, TxObjects, objs.reads(), func(tx Tx, rev uint64) error {
+	err := s.runInternal(ctx, TxObjects, objs.reads(), func(tx Tx) error {
 		ids, _, err := objs.markAvailable(ctx, tx)
 		if err != nil {
 			return err

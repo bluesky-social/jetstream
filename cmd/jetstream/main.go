@@ -454,6 +454,12 @@ func storageCommand() *cli.Command {
 				}),
 				Action: runStorageInit,
 			},
+			{
+				Name:   "migrate",
+				Usage:  "Apply pending SchemaVersion=1-compatible online DDL migrations to an existing disaggregated PostgreSQL catalog without downtime. Safe to re-run.",
+				Flags:  storageMigrateFlags(),
+				Action: runStorageMigrate,
+			},
 		},
 	}
 }
@@ -465,6 +471,18 @@ func storageInitFlags() []cli.Flag {
 	for _, f := range storageFlags() {
 		name := f.Names()[0]
 		if strings.HasPrefix(name, "pg-") || strings.HasPrefix(name, "s3-") || name == "leader-lease" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// storageMigrateFlags is the subset of storageFlags that migrate reads: only
+// the PostgreSQL connection settings.
+func storageMigrateFlags() []cli.Flag {
+	var out []cli.Flag
+	for _, f := range storageFlags() {
+		if strings.HasPrefix(f.Names()[0], "pg-") {
 			out = append(out, f)
 		}
 	}
@@ -492,6 +510,30 @@ func runStorageInit(ctx context.Context, cmd *cli.Command) error {
 	}
 	_, err = fmt.Fprintf(cmd.Root().Writer, "initialized archive %s\n", objstore.FormatUUID(archive.ArchiveID))
 	return err
+}
+
+func runStorageMigrate(ctx context.Context, cmd *cli.Command) error {
+	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, _, err := storageConfigFromCommand(cmd)
+	if err != nil {
+		return err
+	}
+	applied, err := jetstreamd.MigrateStorage(runCtx, cfg.PG)
+	if err != nil {
+		return err
+	}
+	if len(applied) == 0 {
+		_, err = fmt.Fprintln(cmd.Root().Writer, "schema is already up to date")
+		return err
+	}
+	for _, name := range applied {
+		if _, err := fmt.Fprintf(cmd.Root().Writer, "applied online migration %s\n", name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storageFlagCategory groups the disaggregated-storage flags in --help.

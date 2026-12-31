@@ -238,8 +238,47 @@ const fenceSQL = `WITH f AS (
 	RETURNING catalog_revision)
  SELECT max(catalog_revision) * (1 / count(*)) FROM f`
 
-// fencedCode is division_by_zero, which only fenceSQL's stale case raises.
+// fenceNoBumpSQL takes the identical archive FOR UPDATE row lock as fenceSQL
+// without advancing catalog_revision or creating a dead archive tuple.
+// MATERIALIZED prevents the planner from inlining FOR UPDATE into the outer
+// aggregate query (which PostgreSQL forbids).
+const fenceNoBumpSQL = `WITH f AS MATERIALIZED (
+	SELECT 1 FROM archive WHERE id = 1 AND writer_epoch = $1 FOR UPDATE)
+ SELECT 1 / count(*) FROM f`
+
+// fencedCode is division_by_zero, which only fenceSQL/fenceNoBumpSQL's stale
+// case raises.
 const fencedCode = "22012"
+
+func (t *tx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	stmts, err := readStmts(reads)
+	if err != nil {
+		return false, t.fail("fence", err)
+	}
+	b := &pgx.Batch{}
+	b.Queue(fenceNoBumpSQL, epoch)
+	queueReads(b, stmts)
+	br, err := t.send(ctx, b)
+	if err != nil {
+		return false, t.fail("fence", err)
+	}
+	var one int64
+	err = br.QueryRow().Scan(&one)
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == fencedCode {
+		_ = br.Close()
+		t.span.SetAttributes(attribute.Bool("fenced", true))
+		return false, nil
+	}
+	if err != nil {
+		_ = br.Close()
+		return false, t.fail("fence", err)
+	}
+	if err := t.scanReads(br, stmts); err != nil {
+		return false, err
+	}
+	t.span.SetAttributes(attribute.Int64("epoch", int64(epoch)))
+	return true, nil
+}
 
 func (t *tx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
 	stmts, err := readStmts(reads)
@@ -572,7 +611,8 @@ func metaBatch(ops []metastore.Op, maxRows int) *pgx.Batch {
 		case vals != nil:
 			b.Queue(`INSERT INTO metadata_kv (key, value)
 				SELECT * FROM unnest($1::bytea[], $2::bytea[])
-				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, keys, vals)
+				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+				WHERE metadata_kv.value IS DISTINCT FROM EXCLUDED.value`, keys, vals)
 		case keys != nil:
 			b.Queue(`DELETE FROM metadata_kv WHERE key = ANY($1::bytea[])`, keys)
 		}
@@ -1004,28 +1044,51 @@ func collectObjects(rows pgx.Rows) ([]catalog.ObjectRow, error) {
 }
 
 func (t *tx) ClaimObjects(ctx context.Context, gcDelay, orphanAge time.Duration, limit int) ([]catalog.ObjectRow, error) {
-	// The CTE's snapshot of each row is its pre-claim state; RETURNING
-	// reports it, so the caller knows which claims to re-check.
-	// As in marking, restrict the UPDATE target explicitly to avoid a full scan.
+	// Splitting the OR into two UNION ALL branches lets PostgreSQL match the
+	// dedicated partial indexes (objects_gc_available_age and
+	// objects_gc_uploading_age), and `ORDER BY object_id + 0` stops generic
+	// prepared plans from choosing a full objects_pkey scan to avoid sorting
+	// the small eligible slice. Keeping the eligibility predicate in `c`
+	// preserves READ COMMITTED EvalPlanQual rechecks under FOR UPDATE.
 	rows, err := t.query(ctx,
-		`WITH c AS (
+		`WITH page AS MATERIALIZED (
+		     (SELECT object_id FROM objects
+		      WHERE state = 'available' AND unreferenced_at IS NOT NULL
+		        AND unreferenced_at < now() - $1::bigint * interval '1 microsecond'
+		      ORDER BY object_id + 0 LIMIT $3)
+		     UNION ALL
+		     (SELECT object_id FROM objects
+		      WHERE state = 'uploading'
+		        AND created_at < now() - $2::bigint * interval '1 microsecond'
+		      ORDER BY object_id + 0 LIMIT $3)
+		 ), c AS MATERIALIZED (
 		     SELECT `+objectCols+` FROM objects
-		     WHERE (state = 'available' AND unreferenced_at < now() - $1::bigint * interval '1 microsecond')
-		        OR (state = 'uploading' AND created_at < now() - $2::bigint * interval '1 microsecond')
-		     ORDER BY object_id LIMIT $3 FOR UPDATE)
-		 UPDATE objects o SET state = 'deleting' FROM c WHERE o.object_id = c.object_id
-		   AND o.object_id = ANY (ARRAY(SELECT object_id FROM c))
+		     WHERE object_id = ANY (ARRAY(SELECT object_id FROM page ORDER BY object_id LIMIT $3))
+		       AND ((state = 'available' AND unreferenced_at IS NOT NULL
+		             AND unreferenced_at < now() - $1::bigint * interval '1 microsecond')
+		         OR (state = 'uploading'
+		             AND created_at < now() - $2::bigint * interval '1 microsecond'))
+		     ORDER BY object_id FOR UPDATE)
+		 UPDATE objects o SET state = 'deleting' FROM c
+		 WHERE o.object_id = c.object_id
 		 RETURNING c.object_id, c.key, c.sha256, c.byte_length, c.state, c.created_at, c.unreferenced_at`,
 		gcDelay.Microseconds(), orphanAge.Microseconds(), limit)
 	if err != nil {
-		return nil, t.fail("claim_objects", err)
+		return nil, t.failClaim(err)
 	}
 	out, err := collectObjects(rows)
 	if err != nil {
-		return nil, t.fail("claim_objects", err)
+		return nil, t.failClaim(err)
 	}
 	slices.SortFunc(out, func(a, b catalog.ObjectRow) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
+}
+
+func (t *tx) failClaim(err error) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.ConstraintName == objectsReferencedConstraintName {
+		return t.fail("claim_objects", catalog.Corruptf(catalog.SourceGC, "claimed object is referenced: %s", pgErr.Message))
+	}
+	return t.fail("claim_objects", err)
 }
 
 func (t *tx) DeletingObjects(ctx context.Context, limit int) ([]catalog.ObjectRow, error) {

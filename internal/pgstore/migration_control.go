@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The migration control tables carry operator requests to a migrator and
@@ -49,12 +50,34 @@ type MigrationRequest struct {
 
 const migrationRequestColumns = `request_id, action, requested_at, claimed_at, acked_at, result`
 
+const migrationControlDDLAdvisoryLock = 7467818
+
 // EnsureMigrationControl creates the migration control tables if they are
-// missing.
+// missing. Steady-state calls hit the atomic flag in O(1); concurrent DDL
+// across pods is serialized by an advisory lock to avoid PostgreSQL's
+// pg_type unique-violation race on CREATE TABLE IF NOT EXISTS.
 func (s *Store) EnsureMigrationControl(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, migrationControlDDL); err != nil {
-		return fmt.Errorf("pgstore: create migration control tables: %w", err)
+	if s.migrationControlReady.Load() {
+		return nil
 	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT to_regclass('migration_requests') IS NOT NULL AND to_regclass('migration_status') IS NOT NULL`).Scan(&exists); err != nil {
+		return fmt.Errorf("pgstore: check migration control tables: %w", err)
+	}
+	if !exists {
+		err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationControlDDLAdvisoryLock); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, migrationControlDDL)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("pgstore: create migration control tables: %w", err)
+		}
+	}
+	s.migrationControlReady.Store(true)
 	return nil
 }
 
@@ -135,12 +158,26 @@ func (s *Store) SetMigrationStatus(ctx context.Context, status []byte) error {
 	return nil
 }
 
-// MigrationStatus reads the migrator's last status document.
+// MigrationStatus reads the migrator's last status document without running
+// DDL. If the migration_status table does not yet exist it reports absent
+// (ok=false, err=nil), so read-only roles can inspect status safely.
 func (s *Store) MigrationStatus(ctx context.Context) ([]byte, time.Time, bool, error) {
+	if !s.migrationControlReady.Load() {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT to_regclass('migration_status') IS NOT NULL`).Scan(&exists); err != nil {
+			return nil, time.Time{}, false, fmt.Errorf("pgstore: check migration_status table: %w", err)
+		}
+		if !exists {
+			return nil, time.Time{}, false, nil
+		}
+	}
 	var status []byte
 	var at time.Time
 	err := s.pool.QueryRow(ctx, `SELECT status, updated_at FROM migration_status WHERE id = 1`).Scan(&status, &at)
 	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, time.Time{}, false, nil
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "42P01" {
 		return nil, time.Time{}, false, nil
 	}
 	if err != nil {

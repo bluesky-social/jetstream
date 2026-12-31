@@ -1348,7 +1348,6 @@ func normalChanges(c catalog.Changes) catalog.Changes {
 	}
 	c.Segments = nilEmpty(c.Segments)
 	c.Generations = nilEmpty(c.Generations)
-	c.GenerationBlocks = nilEmpty(c.GenerationBlocks)
 	c.ActiveBlocks = nilEmpty(c.ActiveBlocks)
 	c.ActiveBlockKeys = nilEmpty(c.ActiveBlockKeys)
 	c.HotBatches = nilEmpty(c.HotBatches)
@@ -1423,10 +1422,9 @@ func testReadChanges(t *testing.T, b Backend) {
 	c = readChanges(t, b, catalog.ChangesQuery{Since: rActive, FramesFrom: 25})
 	require.Len(t, c.Segments, 2)
 	require.Len(t, c.Generations, 1)
-	require.Len(t, c.GenerationBlocks, 2)
 	require.Len(t, c.ActiveBlocks, 1)
 	require.Equal(t, []catalog.ActiveBlockKey{{Namespace: catalog.Main, Segment: 1}}, c.ActiveBlockKeys)
-	require.Len(t, c.Objects, 3, "block, pointer, and footer")
+	require.Len(t, c.Objects, 2, "active/pointer block and footer; sealed generation_blocks load lazily")
 
 	// A hot-batch-only change still lists every hot batch and active key.
 	rHot := write(t, b, epoch, func(ctx context.Context, tx catalog.Tx, rev uint64) {

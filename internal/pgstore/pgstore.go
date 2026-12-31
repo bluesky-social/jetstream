@@ -101,6 +101,8 @@ type Store struct {
 	readLimits readLimits
 	// leaseReady records that the leader_lease table exists in this database.
 	leaseReady atomic.Bool
+	// migrationControlReady records that the migration control tables exist.
+	migrationControlReady atomic.Bool
 }
 
 var (

@@ -52,12 +52,23 @@ func migrations() ([]string, error) {
 	return out, nil
 }
 
-// Initialize applies every migration to an empty database and inserts the
-// archive row, in one transaction: a failure leaves the database empty. It
-// refuses a database that already has the archive table (design §15.1 step
-// 1). It creates no segment rows; `storage init` does that through a
-// catalog script.
+// Initialize applies the base schema migration, every compiled online
+// migration, and the archive row in one transaction: a failure leaves the
+// database empty, and fresh and upgraded databases hold the exact same schema.
+// It refuses a database that already has the archive table (design §15.1 step
+// 1). It creates no segment rows; `storage init` does that through a catalog
+// script.
 func (s *Store) Initialize(ctx context.Context, archiveID [16]byte) error {
+	return s.initialize(ctx, archiveID, true)
+}
+
+// initializeBase applies only the versioned base schema (`0001_init.sql`) and
+// archive + leader_lease rows without online migrations.
+func (s *Store) initializeBase(ctx context.Context, archiveID [16]byte) error {
+	return s.initialize(ctx, archiveID, false)
+}
+
+func (s *Store) initialize(ctx context.Context, archiveID [16]byte, withOnline bool) error {
 	sqls, err := migrations()
 	if err != nil {
 		return err
@@ -90,6 +101,11 @@ func (s *Store) Initialize(ctx context.Context, archiveID [16]byte) error {
 		}
 		if _, err := tx.Exec(ctx, leaderLeaseDDL); err != nil {
 			return fmt.Errorf("pgstore: create leader_lease table: %w", err)
+		}
+		if withOnline {
+			if err := applyOnlineMigrationsInTx(ctx, tx); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

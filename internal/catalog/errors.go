@@ -23,6 +23,12 @@ var ErrFenced = fmt.Errorf("catalog: fenced out by a newer writer epoch: %w", Er
 // transaction failure it leaves the session usable: the result is known.
 var ErrPrecondition = errors.New("catalog: a fence precondition failed")
 
+// ErrQueryTimeout marks a catalog read canceled by the database's
+// statement_timeout (PostgreSQL SQLSTATE 57014). Callers that support a
+// chunked fallback (such as Follower.read falling back from ReadChanges to
+// readTx) can distinguish a server-side query timeout from fatal errors.
+var ErrQueryTimeout = errors.New("catalog: query timed out")
+
 // Corruption sources for jetstream_storage_corruption_total{source}.
 const (
 	SourceSeq        = "seq"        // stored seq key disagrees with the commit

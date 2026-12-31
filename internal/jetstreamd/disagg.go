@@ -209,10 +209,7 @@ func openBackend(ctx context.Context, cfg StorageConfig, pgMetrics *pgstore.Metr
 			}
 			return pgMigrationControl{pg: pg}, nil
 		},
-		MigrationOperator: func(ctx context.Context) (MigrationOperator, error) {
-			if err := pg.EnsureMigrationControl(ctx); err != nil {
-				return nil, err
-			}
+		MigrationOperator: func(context.Context) (MigrationOperator, error) {
 			return pgMigrationOperator{pg: pg}, nil
 		},
 	}, nil

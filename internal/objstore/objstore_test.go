@@ -55,7 +55,7 @@ func TestRangeLen(t *testing.T) {
 }
 
 // TestKey pins the design §7.1 layout: <archive_id>/objects/<uuid>, both
-// canonical UUIDs, with a fresh v4 UUID per upload attempt.
+// canonical UUIDs, with a fresh v7 UUID per upload attempt.
 func TestKey(t *testing.T) {
 	t.Parallel()
 	archive := [16]byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
@@ -68,7 +68,7 @@ func TestKey(t *testing.T) {
 	require.NotEqual(t, a, b)
 	s := objstore.FormatUUID(a)
 	require.Len(t, s, 36)
-	require.Equal(t, byte('4'), s[14], "version nibble")
+	require.Equal(t, byte('7'), s[14], "version nibble")
 	require.Contains(t, "89ab", string(s[19]), "variant nibble")
 }
 

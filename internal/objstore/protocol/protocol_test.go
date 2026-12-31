@@ -208,7 +208,7 @@ type ageTx struct {
 	ages chan time.Duration
 }
 
-func (t ageTx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
+func (t ageTx) recordAges(reads []catalog.Read) {
 	for _, r := range reads {
 		if r, ok := r.(*catalog.AvailableObjectsRead); ok {
 			select {
@@ -217,6 +217,15 @@ func (t ageTx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Rea
 			}
 		}
 	}
+}
+
+func (t ageTx) Fence(ctx context.Context, epoch uint64, reads ...catalog.Read) (bool, error) {
+	t.recordAges(reads)
+	return t.Tx.Fence(ctx, epoch, reads...)
+}
+
+func (t ageTx) FenceBump(ctx context.Context, epoch uint64, reads ...catalog.Read) (uint64, bool, error) {
+	t.recordAges(reads)
 	return t.Tx.FenceBump(ctx, epoch, reads...)
 }
 

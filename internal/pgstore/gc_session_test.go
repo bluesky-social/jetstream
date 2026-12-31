@@ -37,7 +37,7 @@ func TestGCSessionPlanModes(t *testing.T) {
 					require.Equal(t, want, page, "committed mark page after %d", after)
 					after = page.Last
 				}
-				require.Equal(t, uint64(4), gcSessionRevision(t, store), "each page commits its fence")
+				require.Zero(t, gcSessionRevision(t, store), "TxGC holds the epoch fence without bumping catalog_revision")
 				require.Equal(t, before, gcSessionObjects(t, store, 1, 2, 3, 4, 7, 8, 10, 11, 12), "all four reference kinds and pre-existing ages survive marking")
 				for _, row := range gcSessionObjects(t, store, 5, 6, 9) {
 					require.False(t, row.UnreferencedAt.IsZero(), "object %d mark committed", row.ID)
