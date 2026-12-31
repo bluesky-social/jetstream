@@ -35,6 +35,9 @@ type MigrationOperator interface {
 type pgMigrationOperator struct{ pg *pgstore.Store }
 
 func (o pgMigrationOperator) Request(ctx context.Context, action string) (int64, error) {
+	if err := o.pg.EnsureMigrationControl(ctx); err != nil {
+		return 0, err
+	}
 	return o.pg.RequestMigration(ctx, action)
 }
 
