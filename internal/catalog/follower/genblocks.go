@@ -19,8 +19,7 @@ import (
 const maxGenBlockCache = 256
 
 // genBlockData holds the immutable per-block object mapping of one sealed
-// generation, loaded lazily on first block/segment read (or populated directly
-// when an incremental ReadChanges tick seals a new generation).
+// generation, loaded lazily on first block/segment read.
 type genBlockData struct {
 	blockIDs  []uint64
 	blockLens []int64

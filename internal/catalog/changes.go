@@ -38,10 +38,10 @@ type Changes struct {
 	// Segments are the segment rows with revision > Since, as
 	// ReadTx.SegmentsSince.
 	Segments []SegmentRow
-	// Generations and GenerationBlocks are those of the sealed segments in
-	// Segments, ordered as ReadTx.Generations and ReadTx.GenerationBlocks.
-	Generations      []GenerationRow
-	GenerationBlocks []GenerationBlockRow
+	// Generations are those of the sealed segments in Segments, ordered as
+	// ReadTx.Generations. Sealed generation blocks load lazily on demand
+	// through ReadTx.GenerationBlocks rather than riding every tick.
+	Generations []GenerationRow
 	// ActiveBlocks are the active block rows with revision > Since;
 	// ActiveBlockKeys is every active block's key.
 	ActiveBlocks    []ActiveBlockRow
@@ -49,8 +49,7 @@ type Changes struct {
 	// HotBatches is every hot batch, as ReadTx.HotBatches(FramesFrom).
 	HotBatches []HotBatchRow
 	// Objects are the rows of every object Generations (footers),
-	// GenerationBlocks, ActiveBlocks, and the pointer HotBatches reference,
-	// in object_id order.
+	// ActiveBlocks, and the pointer HotBatches reference, in object_id order.
 	Objects []ObjectRow
 }
 
@@ -86,9 +85,6 @@ func ReadChangesTx(ctx context.Context, rtx ReadTx, q ChangesQuery) (Changes, er
 		if c.Generations, err = rtx.Generations(ctx, genIDs); err != nil {
 			return Changes{}, err
 		}
-		if c.GenerationBlocks, err = rtx.GenerationBlocks(ctx, genIDs); err != nil {
-			return Changes{}, err
-		}
 	}
 	if c.ActiveBlocks, err = rtx.ActiveBlocksSince(ctx, q.Since); err != nil {
 		return Changes{}, err
@@ -102,9 +98,6 @@ func ReadChangesTx(ctx context.Context, rtx ReadTx, q ChangesQuery) (Changes, er
 	var ids []uint64
 	for _, g := range c.Generations {
 		ids = append(ids, g.FooterObjectID)
-	}
-	for _, gb := range c.GenerationBlocks {
-		ids = append(ids, gb.ObjectID)
 	}
 	for _, b := range c.ActiveBlocks {
 		ids = append(ids, b.ObjectID)
