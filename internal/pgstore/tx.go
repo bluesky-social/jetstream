@@ -1044,17 +1044,33 @@ func collectObjects(rows pgx.Rows) ([]catalog.ObjectRow, error) {
 }
 
 func (t *tx) ClaimObjects(ctx context.Context, gcDelay, orphanAge time.Duration, limit int) ([]catalog.ObjectRow, error) {
-	// The CTE's snapshot of each row is its pre-claim state; RETURNING
-	// reports it, so the caller knows which claims to re-check.
-	// As in marking, restrict the UPDATE target explicitly to avoid a full scan.
+	// Splitting the OR into two UNION ALL branches lets PostgreSQL match the
+	// dedicated partial indexes (objects_gc_available_age and
+	// objects_gc_uploading_age), and `ORDER BY object_id + 0` stops generic
+	// prepared plans from choosing a full objects_pkey scan to avoid sorting
+	// the small eligible slice. Keeping the eligibility predicate in `c`
+	// preserves READ COMMITTED EvalPlanQual rechecks under FOR UPDATE.
 	rows, err := t.query(ctx,
-		`WITH c AS (
+		`WITH page AS MATERIALIZED (
+		     (SELECT object_id FROM objects
+		      WHERE state = 'available' AND unreferenced_at IS NOT NULL
+		        AND unreferenced_at < now() - $1::bigint * interval '1 microsecond'
+		      ORDER BY object_id + 0 LIMIT $3)
+		     UNION ALL
+		     (SELECT object_id FROM objects
+		      WHERE state = 'uploading'
+		        AND created_at < now() - $2::bigint * interval '1 microsecond'
+		      ORDER BY object_id + 0 LIMIT $3)
+		 ), c AS MATERIALIZED (
 		     SELECT `+objectCols+` FROM objects
-		     WHERE (state = 'available' AND unreferenced_at < now() - $1::bigint * interval '1 microsecond')
-		        OR (state = 'uploading' AND created_at < now() - $2::bigint * interval '1 microsecond')
-		     ORDER BY object_id LIMIT $3 FOR UPDATE)
-		 UPDATE objects o SET state = 'deleting' FROM c WHERE o.object_id = c.object_id
-		   AND o.object_id = ANY (ARRAY(SELECT object_id FROM c))
+		     WHERE object_id = ANY (ARRAY(SELECT object_id FROM page ORDER BY object_id LIMIT $3))
+		       AND ((state = 'available' AND unreferenced_at IS NOT NULL
+		             AND unreferenced_at < now() - $1::bigint * interval '1 microsecond')
+		         OR (state = 'uploading'
+		             AND created_at < now() - $2::bigint * interval '1 microsecond'))
+		     ORDER BY object_id FOR UPDATE)
+		 UPDATE objects o SET state = 'deleting' FROM c
+		 WHERE o.object_id = c.object_id
 		 RETURNING c.object_id, c.key, c.sha256, c.byte_length, c.state, c.created_at, c.unreferenced_at`,
 		gcDelay.Microseconds(), orphanAge.Microseconds(), limit)
 	if err != nil {

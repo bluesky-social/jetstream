@@ -331,20 +331,28 @@ func (r *readTx) MetaGet(ctx context.Context, keys [][]byte) (map[string][]byte,
 }
 
 func (r *readTx) ObjectStates(ctx context.Context) (map[catalog.ObjectState]int64, error) {
-	rows, err := r.tx.Query(ctx, `SELECT state, count(*) FROM objects GROUP BY state`)
+	// Inside this REPEATABLE READ snapshot, total minus uploading minus
+	// deleting equals available (objects.state CHECK permits only those three).
+	// Counting via objects_pkey plus the small uploading/deleting partial
+	// indexes avoids depending on objects_gc and prevents Seq Scans if
+	// objects_gc is dropped after rollover.
+	var total, uploading, deleting int64
+	err := r.tx.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM objects),
+		(SELECT count(*) FROM objects WHERE state = 'uploading'),
+		(SELECT count(*) FROM objects WHERE state = 'deleting')`).Scan(&total, &uploading, &deleting)
 	if err != nil {
 		return nil, r.fail("object_states", err)
 	}
 	out := map[catalog.ObjectState]int64{}
-	var (
-		state string
-		n     int64
-	)
-	if _, err := pgx.ForEachRow(rows, []any{&state, &n}, func() error {
-		out[catalog.ObjectState(state)] = n
-		return nil
-	}); err != nil {
-		return nil, r.fail("object_states", err)
+	if available := total - uploading - deleting; available > 0 {
+		out[catalog.ObjectAvailable] = available
+	}
+	if uploading > 0 {
+		out[catalog.ObjectUploading] = uploading
+	}
+	if deleting > 0 {
+		out[catalog.ObjectDeleting] = deleting
 	}
 	return out, nil
 }

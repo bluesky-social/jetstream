@@ -92,7 +92,8 @@ func captureGCPlanStatement(before, after []gcPlanStatement, kind string) (gcPla
 		case "mark":
 			match = strings.HasPrefix(sql, "WITH page AS (") && strings.Contains(sql, "marked AS (") && strings.Contains(sql, "UPDATE objects ") && strings.Contains(sql, "SET unreferenced_at = now()")
 		case "claim":
-			match = strings.HasPrefix(sql, "WITH c AS (") && strings.Contains(sql, "UPDATE objects ") && strings.Contains(sql, "SET state = 'deleting'")
+			match = (strings.HasPrefix(sql, "WITH page AS MATERIALIZED (") || strings.HasPrefix(sql, "WITH c AS (")) &&
+				strings.Contains(sql, "UPDATE objects ") && strings.Contains(sql, "SET state = 'deleting'")
 		default:
 			return gcPlanStatement{}, fmt.Errorf("unknown GC operation %q", kind)
 		}
