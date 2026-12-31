@@ -426,6 +426,10 @@ func (t *tx) insertHotBatch(ctx context.Context, row catalog.HotBatchRow) error 
 		return err
 	}
 	switch {
+	case row.FirstSeq == 0:
+		return t.abort(violation("hot_batches_first_seq_check", "first_seq %d", row.FirstSeq))
+	case row.MinWitnessedUS > row.MaxWitnessedUS:
+		return t.abort(violation("hot_batches_witnessed_check", "[%d,%d]", row.MinWitnessedUS, row.MaxWitnessedUS))
 	case row.EventCount == 0 || row.EventCount > math.MaxInt32:
 		return t.abort(violation("hot_batches_event_count_check", "event_count %d", row.EventCount))
 	case row.LastSeq-row.FirstSeq+1 != uint64(row.EventCount):
@@ -507,11 +511,23 @@ func (t *tx) insertActiveBlock(ctx context.Context, row catalog.ActiveBlockRow) 
 	if err := t.bigints("active_segment_blocks", row.Segment, row.ObjectID, row.MinSeq, row.MaxSeq, row.Revision); err != nil {
 		return err
 	}
-	if row.EventCount == 0 || row.EventCount > math.MaxInt32 {
+	switch {
+	case row.EventCount == 0 || row.EventCount > math.MaxInt32:
 		return t.abort(violation("active_segment_blocks_event_count_check", "event_count %d", row.EventCount))
-	}
-	if row.Ordinal < 0 || row.Ordinal > math.MaxInt32 {
-		return t.abort(violation("active_segment_blocks_ordinal", "ordinal %d out of integer range", row.Ordinal))
+	case row.Ordinal < 0 || row.Ordinal > math.MaxInt32:
+		return t.abort(violation("active_segment_blocks_ordinal_check", "ordinal %d out of integer range", row.Ordinal))
+	case row.MinSeq == 0:
+		return t.abort(violation("active_segment_blocks_min_seq_check", "min_seq %d", row.MinSeq))
+	case row.MaxSeq < row.MinSeq:
+		return t.abort(violation("active_segment_blocks_seq_range_check", "[%d,%d]", row.MinSeq, row.MaxSeq))
+	case row.MaxSeq-row.MinSeq+1 != uint64(row.EventCount):
+		return t.abort(violation("active_segment_blocks_event_count_seq_check", "[%d,%d] event_count %d", row.MinSeq, row.MaxSeq, row.EventCount))
+	case row.MinWitnessedUS > row.MaxWitnessedUS:
+		return t.abort(violation("active_segment_blocks_witnessed_check", "[%d,%d]", row.MinWitnessedUS, row.MaxWitnessedUS))
+	case row.CompressedLength <= 0:
+		return t.abort(violation("active_segment_blocks_compressed_length_check", "compressed_length %d", row.CompressedLength))
+	case row.UncompressedLength < 0:
+		return t.abort(violation("active_segment_blocks_uncompressed_length_check", "uncompressed_length %d", row.UncompressedLength))
 	}
 	k := blockKey(row.Namespace, row.Segment, row.Ordinal)
 	if _, dup := t.s.activeBlocks.get(k); dup {
@@ -595,7 +611,10 @@ func (t *tx) insertGenerationBlocks(ctx context.Context, rows []catalog.Generati
 	}
 	for _, r := range rows {
 		if r.Ordinal < 0 || r.Ordinal > math.MaxInt32 {
-			return t.abort(violation("generation_blocks_ordinal", "ordinal %d out of integer range", r.Ordinal))
+			return t.abort(violation("generation_blocks_ordinal_check", "ordinal %d out of integer range", r.Ordinal))
+		}
+		if r.CompressedLength <= 0 {
+			return t.abort(violation("generation_blocks_compressed_length_check", "compressed_length %d", r.CompressedLength))
 		}
 		if _, ok := t.s.generations.get(r.GenerationID); !ok {
 			return t.abort(violation("generation_blocks_generation_id_fkey", "generation %d does not exist", r.GenerationID))
@@ -812,6 +831,7 @@ func (t *tx) ClaimObjects(ctx context.Context, gcDelay, orphanAge time.Duration,
 		return nil, err
 	}
 	now := t.now()
+	refs := referenced(t.s)
 	var out []catalog.ObjectRow
 	for _, id := range t.s.objects.keys() {
 		if len(out) >= limit {
@@ -820,9 +840,15 @@ func (t *tx) ClaimObjects(ctx context.Context, gcDelay, orphanAge time.Duration,
 		row, _ := t.s.objects.get(id)
 		switch {
 		case row.State == catalog.ObjectAvailable && !row.UnreferencedAt.IsZero() && row.UnreferencedAt.Before(now.Add(-gcDelay)):
+			if refs[id] {
+				return nil, t.abort(catalog.Corruptf(catalog.SourceGC, "claimed object %d is referenced", id))
+			}
 			// Leaving 'available' leaves the partial unique index too.
 			t.s.objectsBySHA.del(string(row.SHA256[:]))
 		case row.State == catalog.ObjectUploading && row.CreatedAt.Before(now.Add(-orphanAge)):
+			if refs[id] {
+				return nil, t.abort(catalog.Corruptf(catalog.SourceGC, "claimed object %d is referenced", id))
+			}
 		default:
 			continue
 		}
@@ -921,6 +947,10 @@ func (t *tx) Commit(ctx context.Context) error {
 		t.finish()
 		return nil
 	}
+	if err := t.checkDeferredConstraints(); err != nil {
+		t.finish()
+		return err
+	}
 	f := t.db.commitFault(t.cl, t.kind)
 	if f != nil && f.Kind == FaultCommitFails {
 		t.finish()
@@ -944,6 +974,32 @@ func (t *tx) Rollback(context.Context) error {
 func (t *tx) finish() {
 	t.release()
 	t.done = true
+}
+
+// checkDeferredConstraints mirrors PostgreSQL's DEFERRABLE INITIALLY DEFERRED
+// constraints on segment_generations and segments checked at COMMIT (C1).
+func (t *tx) checkDeferredConstraints() error {
+	genBySeg := make(map[string]uint64, len(t.s.generations.all()))
+	for id, g := range t.s.generations.all() {
+		k := segKey(g.Namespace, g.Segment)
+		if prev, dup := genBySeg[k]; dup {
+			return violation("segment_generations_one_per_seg",
+				"(%s, %d) already has generation %d (duplicate %d)", g.Namespace, g.Segment, prev, id)
+		}
+		genBySeg[k] = id
+	}
+	for _, seg := range t.s.segments.all() {
+		if seg.State != catalog.Sealed {
+			continue
+		}
+		g, ok := t.s.generations.get(seg.GenerationID)
+		if !ok || g.Namespace != seg.Namespace || g.Segment != seg.Index {
+			return violation("segments_current_generation_fkey",
+				"sealed segment (%s, %d) references missing or mismatched generation %d",
+				seg.Namespace, seg.Index, seg.GenerationID)
+		}
+	}
+	return nil
 }
 
 // bigints rejects values a PostgreSQL bigint cannot hold.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -62,6 +63,62 @@ const metadataKVAutovacuumSQL = `ALTER TABLE metadata_kv SET (
 	autovacuum_analyze_scale_factor = 0.01
 )`
 
+type constraintDef struct {
+	table string
+	name  string
+	def   string
+}
+
+var domainCheckConstraints = []constraintDef{
+	{table: "hot_batches", name: "hot_batches_first_seq_check", def: "CHECK (first_seq > 0)"},
+	{table: "hot_batches", name: "hot_batches_witnessed_check", def: "CHECK (min_witnessed_us <= max_witnessed_us)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_ordinal_check", def: "CHECK (ordinal >= 0)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_min_seq_check", def: "CHECK (min_seq > 0)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_seq_range_check", def: "CHECK (max_seq >= min_seq)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_event_count_seq_check", def: "CHECK (max_seq - min_seq + 1 = event_count)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_witnessed_check", def: "CHECK (min_witnessed_us <= max_witnessed_us)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_compressed_length_check", def: "CHECK (compressed_length > 0)"},
+	{table: "active_segment_blocks", name: "active_segment_blocks_uncompressed_length_check", def: "CHECK (uncompressed_length >= 0)"},
+	{table: "generation_blocks", name: "generation_blocks_ordinal_check", def: "CHECK (ordinal >= 0)"},
+	{table: "generation_blocks", name: "generation_blocks_compressed_length_check", def: "CHECK (compressed_length > 0)"},
+	{table: "segments", name: "segments_segment_index_check", def: "CHECK (segment_index >= 0)"},
+	{table: "segments", name: "segments_revision_check", def: "CHECK (revision >= 0)"},
+	{table: "objects", name: "objects_uploading_unreferenced_check", def: "CHECK (NOT (state = 'uploading' AND unreferenced_at IS NOT NULL))"},
+}
+
+const segmentsCurrentGenFKDef = `FOREIGN KEY (current_generation_id, namespace, segment_index)
+	REFERENCES segment_generations (generation_id, namespace, segment_index)
+	DEFERRABLE INITIALLY DEFERRED`
+
+const objectsReferencedConstraintName = "objects_referenced_must_be_available"
+
+const objectsReferencedTriggerFuncSQL = `
+CREATE OR REPLACE FUNCTION objects_forbid_non_available_when_referenced()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+	IF EXISTS (SELECT 1 FROM hot_batches h WHERE h.object_id = NEW.object_id)
+	   OR EXISTS (SELECT 1 FROM active_segment_blocks a WHERE a.object_id = NEW.object_id)
+	   OR EXISTS (SELECT 1 FROM generation_blocks g WHERE g.object_id = NEW.object_id)
+	   OR EXISTS (SELECT 1 FROM segment_generations s WHERE s.footer_object_id = NEW.object_id)
+	THEN
+		RAISE EXCEPTION 'object % is still referenced and cannot transition to state %',
+			NEW.object_id, NEW.state
+			USING ERRCODE = '23503',
+			      CONSTRAINT = 'objects_referenced_must_be_available';
+	END IF;
+	RETURN NEW;
+END;
+$$`
+
+const objectsReferencedTriggerSQL = `
+CREATE TRIGGER objects_forbid_non_available_when_referenced
+	BEFORE UPDATE OF state ON objects
+	FOR EACH ROW
+	WHEN (NEW.state <> 'available')
+	EXECUTE FUNCTION objects_forbid_non_available_when_referenced()`
+
 // onlineMigrations is the ordered manifest of SchemaVersion=1-compatible online
 // DDL steps applied by `jetstream storage migrate` on existing databases and
 // atomically by `Store.Initialize` on fresh databases so both produce the exact
@@ -89,12 +146,97 @@ var onlineMigrations = []OnlineMigration{
 	{
 		Name: "0002_metadata_kv_autovacuum",
 		ApplyOnline: func(ctx context.Context, conn *pgxpool.Conn) error {
-			_, err := conn.Exec(ctx, metadataKVAutovacuumSQL)
-			return err
+			return execBriefStrongLock(ctx, conn, metadataKVAutovacuumSQL)
 		},
 		ApplyInTx: func(ctx context.Context, tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, metadataKVAutovacuumSQL)
 			return err
+		},
+	},
+	{
+		Name: "0003_segment_generation_integrity",
+		ApplyOnline: func(ctx context.Context, conn *pgxpool.Conn) error {
+			if err := ensureUniqueConstraintOnline(ctx, conn,
+				"segment_generations", "segment_generations_id_seg_key", "segment_generations_id_seg_idx",
+				"generation_id, namespace, segment_index", false); err != nil {
+				return err
+			}
+			if err := ensureUniqueConstraintOnline(ctx, conn,
+				"segment_generations", "segment_generations_one_per_seg", "segment_generations_seg_idx",
+				"namespace, segment_index", true); err != nil {
+				return err
+			}
+			return ensureValidatedConstraint(ctx, conn, "segments", "segments_current_generation_fkey", segmentsCurrentGenFKDef)
+		},
+		ApplyInTx: func(ctx context.Context, tx pgx.Tx) error {
+			for _, q := range []string{
+				`ALTER TABLE segment_generations ADD CONSTRAINT segment_generations_id_seg_key UNIQUE (generation_id, namespace, segment_index)`,
+				`ALTER TABLE segment_generations ADD CONSTRAINT segment_generations_one_per_seg UNIQUE (namespace, segment_index) DEFERRABLE INITIALLY DEFERRED`,
+				`ALTER TABLE segments ADD CONSTRAINT segments_current_generation_fkey ` + segmentsCurrentGenFKDef,
+			} {
+				if _, err := tx.Exec(ctx, q); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
+	{
+		Name: "0004_domain_check_constraints",
+		ApplyOnline: func(ctx context.Context, conn *pgxpool.Conn) error {
+			for _, c := range domainCheckConstraints {
+				if err := ensureValidatedConstraint(ctx, conn, c.table, c.name, c.def); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		ApplyInTx: func(ctx context.Context, tx pgx.Tx) error {
+			for _, c := range domainCheckConstraints {
+				q := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s",
+					pgx.Identifier{c.table}.Sanitize(), pgx.Identifier{c.name}.Sanitize(), c.def)
+				if _, err := tx.Exec(ctx, q); err != nil {
+					return fmt.Errorf("add constraint %s.%s: %w", c.table, c.name, err)
+				}
+			}
+			return nil
+		},
+	},
+	{
+		Name: "0005_objects_referenced_state_trigger",
+		ApplyOnline: func(ctx context.Context, conn *pgxpool.Conn) error {
+			if _, err := conn.Exec(ctx, objectsReferencedTriggerFuncSQL); err != nil {
+				return fmt.Errorf("create trigger function: %w", err)
+			}
+			var exists bool
+			if err := conn.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM pg_trigger tg
+					JOIN pg_class t ON t.oid = tg.tgrelid
+					JOIN pg_namespace n ON n.oid = t.relnamespace
+					WHERE n.nspname = current_schema()
+					  AND t.relname = 'objects'
+					  AND tg.tgname = 'objects_forbid_non_available_when_referenced'
+					  AND NOT tg.tgisinternal
+				)`).Scan(&exists); err != nil {
+				return fmt.Errorf("check trigger: %w", err)
+			}
+			if !exists {
+				if err := execBriefStrongLock(ctx, conn, objectsReferencedTriggerSQL); err != nil {
+					return fmt.Errorf("create trigger: %w", err)
+				}
+			}
+			return nil
+		},
+		ApplyInTx: func(ctx context.Context, tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, objectsReferencedTriggerFuncSQL); err != nil {
+				return fmt.Errorf("create trigger function: %w", err)
+			}
+			if _, err := tx.Exec(ctx, objectsReferencedTriggerSQL); err != nil {
+				return fmt.Errorf("create trigger: %w", err)
+			}
+			return nil
 		},
 	},
 }
@@ -291,4 +433,99 @@ func ensureConcurrentIndex(ctx context.Context, conn *pgxpool.Conn, name, create
 		return fmt.Errorf("create index %s: %w", name, err)
 	}
 	return nil
+}
+
+func constraintState(ctx context.Context, conn *pgxpool.Conn, table, name string) (exists, validated bool, err error) {
+	err = conn.QueryRow(ctx, `
+		SELECT c.convalidated
+		FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		JOIN pg_namespace n ON n.oid = t.relnamespace
+		WHERE n.nspname = current_schema() AND t.relname = $1 AND c.conname = $2`,
+		table, name).Scan(&validated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("check constraint %s.%s: %w", table, name, err)
+	}
+	return true, validated, nil
+}
+
+// ensureUniqueConstraintOnline builds idxName concurrently and promotes it to a
+// UNIQUE constraint (which renames the index to constraintName). Checking the
+// constraint first makes retries idempotent after promotion.
+func ensureUniqueConstraintOnline(ctx context.Context, conn *pgxpool.Conn, table, constraintName, idxName, cols string, deferrable bool) error {
+	exists, _, err := constraintState(ctx, conn, table, constraintName)
+	if err != nil || exists {
+		return err
+	}
+	createIdx := fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY %s ON %s (%s)",
+		pgx.Identifier{idxName}.Sanitize(), pgx.Identifier{table}.Sanitize(), cols)
+	if err := ensureConcurrentIndex(ctx, conn, idxName, createIdx); err != nil {
+		return err
+	}
+	add := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s UNIQUE USING INDEX %s",
+		pgx.Identifier{table}.Sanitize(), pgx.Identifier{constraintName}.Sanitize(), pgx.Identifier{idxName}.Sanitize())
+	if deferrable {
+		add += " DEFERRABLE INITIALLY DEFERRED"
+	}
+	if err := execBriefStrongLock(ctx, conn, add); err != nil {
+		return fmt.Errorf("add unique constraint %s.%s: %w", table, constraintName, err)
+	}
+	return nil
+}
+
+// ensureValidatedConstraint adds a CHECK or FOREIGN KEY constraint NOT VALID
+// (brief metadata lock bounded by lock_timeout) and then validates it with
+// SHARE UPDATE EXCLUSIVE.
+func ensureValidatedConstraint(ctx context.Context, conn *pgxpool.Conn, table, name, def string) error {
+	exists, validated, err := constraintState(ctx, conn, table, name)
+	if err != nil {
+		return err
+	}
+	if exists && validated {
+		return nil
+	}
+	tIdent := pgx.Identifier{table}.Sanitize()
+	cIdent := pgx.Identifier{name}.Sanitize()
+	if !exists {
+		if err := execBriefStrongLock(ctx, conn, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s NOT VALID", tIdent, cIdent, def)); err != nil {
+			return fmt.Errorf("add constraint %s.%s: %w", table, name, err)
+		}
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER TABLE %s VALIDATE CONSTRAINT %s", tIdent, cIdent)); err != nil {
+		return fmt.Errorf("validate constraint %s.%s: %w", table, name, err)
+	}
+	return nil
+}
+
+// execBriefStrongLock runs a fast metadata-only DDL statement (ADD CONSTRAINT
+// NOT VALID, ADD CONSTRAINT UNIQUE USING INDEX, CREATE TRIGGER, ALTER TABLE
+// SET) inside a short transaction with SET LOCAL lock_timeout = '2s' so it
+// never queues behind a long-running query and stalls live traffic. On
+// lock_timeout (55P03) it backs off briefly and retries a few times.
+func execBriefStrongLock(ctx context.Context, conn *pgxpool.Conn, sql string) error {
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		err := pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, sql)
+			return err
+		})
+		if err == nil {
+			return nil
+		}
+		pgErr, isPG := errors.AsType[*pgconn.PgError](err)
+		if !isPG || pgErr.Code != "55P03" || attempt == maxAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }

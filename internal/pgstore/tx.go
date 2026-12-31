@@ -1074,14 +1074,21 @@ func (t *tx) ClaimObjects(ctx context.Context, gcDelay, orphanAge time.Duration,
 		 RETURNING c.object_id, c.key, c.sha256, c.byte_length, c.state, c.created_at, c.unreferenced_at`,
 		gcDelay.Microseconds(), orphanAge.Microseconds(), limit)
 	if err != nil {
-		return nil, t.fail("claim_objects", err)
+		return nil, t.failClaim(err)
 	}
 	out, err := collectObjects(rows)
 	if err != nil {
-		return nil, t.fail("claim_objects", err)
+		return nil, t.failClaim(err)
 	}
 	slices.SortFunc(out, func(a, b catalog.ObjectRow) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
+}
+
+func (t *tx) failClaim(err error) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.ConstraintName == objectsReferencedConstraintName {
+		return t.fail("claim_objects", catalog.Corruptf(catalog.SourceGC, "claimed object is referenced: %s", pgErr.Message))
+	}
+	return t.fail("claim_objects", err)
 }
 
 func (t *tx) DeletingObjects(ctx context.Context, limit int) ([]catalog.ObjectRow, error) {
