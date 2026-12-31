@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 )
 
 var (
@@ -96,12 +98,49 @@ func Key(archiveID, key [16]byte) string {
 	return FormatUUID(archiveID) + "/objects/" + FormatUUID(key)
 }
 
-// NewUUID returns a random version 4 UUID. Every upload attempt gets a fresh
-// one, so no key is ever written twice.
+// uuidV7State packs (unix_ms << 12) | seq for RFC 9562 §6.2 Method 1
+// monotonic UUIDv7 generation.
+var uuidV7State atomic.Uint64
+
+// NewUUID returns a time-ordered version 7 UUID (RFC 9562). Every upload
+// attempt gets a fresh one, so no key is ever written twice, and time-ordered
+// keys append at the right edge of PostgreSQL's objects_key_key B-tree instead
+// of causing random leaf-page splits.
 func NewUUID() [16]byte {
 	var u [16]byte
-	_, _ = rand.Read(u[:]) // crypto/rand.Read never returns an error
-	u[6] = u[6]&0x0f | 0x40
+	_, _ = rand.Read(u[8:]) // crypto/rand.Read never returns an error
+
+	nowMS := time.Now().UnixMilli()
+	if nowMS < 0 {
+		nowMS = 0
+	}
+	const maxMS = (uint64(1) << 48) - 1
+	ms := min(uint64(nowMS), maxMS)
+	base := ms << 12
+
+	var stamp uint64
+	for {
+		prev := uuidV7State.Load()
+		next := base
+		if next <= prev {
+			next = prev + 1
+		}
+		if uuidV7State.CompareAndSwap(prev, next) {
+			stamp = next
+			break
+		}
+	}
+
+	ts := stamp >> 12
+	seq := stamp & 0x0fff
+	u[0] = byte(ts >> 40)
+	u[1] = byte(ts >> 32)
+	u[2] = byte(ts >> 24)
+	u[3] = byte(ts >> 16)
+	u[4] = byte(ts >> 8)
+	u[5] = byte(ts)
+	u[6] = 0x70 | byte(seq>>8)
+	u[7] = byte(seq)
 	u[8] = u[8]&0x3f | 0x80
 	return u
 }

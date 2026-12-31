@@ -572,7 +572,8 @@ func metaBatch(ops []metastore.Op, maxRows int) *pgx.Batch {
 		case vals != nil:
 			b.Queue(`INSERT INTO metadata_kv (key, value)
 				SELECT * FROM unnest($1::bytea[], $2::bytea[])
-				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, keys, vals)
+				ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+				WHERE metadata_kv.value IS DISTINCT FROM EXCLUDED.value`, keys, vals)
 		case keys != nil:
 			b.Queue(`DELETE FROM metadata_kv WHERE key = ANY($1::bytea[])`, keys)
 		}
